@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-progress",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "description": "Two-row session header progress pill: current step and elapsed time over a full-width segmented bar.",
   "type": "module",

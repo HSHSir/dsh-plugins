@@ -47,6 +47,10 @@ window.__ModuleLoader__.load({
   font-size: 11.5px;
   line-height: 1;
   white-space: nowrap;
+  /* A button centres its text by default, and that is inherited all the way
+     down: the step name has to start at the left edge, so the label sits
+     directly above the first segment instead of floating in the middle. */
+  text-align: left;
   cursor: pointer;
 }
 .mwProgBtn:hover,
@@ -75,6 +79,7 @@ window.__ModuleLoader__.load({
   min-width: 0;
   /* It grows into the space the fixed pill leaves over instead of sizing the
      pill: a short label would otherwise shrink the whole control. */
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -90,7 +95,7 @@ window.__ModuleLoader__.load({
   align-items: stretch;
   flex: none;
   width: 100%;
-  height: 4px;
+  height: 5px;
   overflow: hidden;
 }
 .mwProgBar {
@@ -99,7 +104,7 @@ window.__ModuleLoader__.load({
   gap: 2px;
   flex: 1 1 auto;
   min-width: 0;
-  height: 4px;
+  height: 5px;
 }
 .mwProgSeg {
   flex: 1 1 0;
