@@ -88,6 +88,16 @@ window.__ModuleLoader__.load({
 .mwProgBtn[data-busy='true'] .mwProgState {
   color: var(--dsw-alias-label-primary);
 }
+/* The plan stopped describing the turn: the pill now names the live action, and
+   the label keeps the muted tone so it does not read as a new plan step. A
+   dotted rule under the pill is the only extra mark — the state is already said
+   in words, this just tells the eye the shape of it changed. */
+.mwProgBtn[data-stale='true'] .mwProgTime {
+  opacity: 0.6;
+}
+.mwProgBtn[data-stale='true'] {
+  box-shadow: inset 0 -1px 0 0 var(--dsw-alias-border-l2);
+}
 /* The bar spans the pill instead of sitting beside the label: at 4px it reads
    as a rule under the text, so nothing has to be reserved for it sideways. */
 .mwProgTrack {
@@ -224,6 +234,26 @@ window.__ModuleLoader__.load({
 .mwProgPopBody {
   overflow: auto;
   padding: 4px 0 10px;
+}
+/* Shown only when the plan lags behind; it separates "what is happening now"
+   from "what the plan said", so the two lists cannot be misread as one. */
+.mwProgNote {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 12px 4px;
+  padding: 5px 8px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: var(--dsw-alias-interactive-bg-hover);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+.mwProgNoteText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mwProgGroup {
   padding: 6px 0 2px;
@@ -541,6 +571,12 @@ window.__ModuleLoader__.load({
     /** A long turn still produces many phases; the list is a progress view, not
      * a transcript, so it keeps the recent end and counts the rest. */
     const MAX_STEPS = 6;
+    /** When a plan stops describing the turn: this many finished calls after
+     * the last `todo_write`, and at least this long since it. Both are needed —
+     * one long step can legitimately read ten files, and a burst of writes right
+     * after an update is not neglect either. */
+    const STALE_CALLS = 6;
+    const STALE_MS = 90 * 1000;
 
     /** Fold adjacent same-phase steps into one. Nothing else: an earlier rule
      * also absorbed a single-call "detour" sitting between two same-phase
@@ -678,6 +714,36 @@ window.__ModuleLoader__.load({
       return { startedAt, lastAt };
     }
 
+    /** How well the todo list still describes what is happening.
+     *
+     * A plan is written by the model, so it is only as current as the model's
+     * last `todo_write`: a list written once and then left alone keeps claiming
+     * "step 1 in progress" while the turn races through ten more phases. When
+     * that happens the pill stops repeating the plan and shows the live action
+     * instead — a stale answer is worse than a vaguer one.
+     *
+     * `planAt` is 0 when the write is outside the trajectory window; the caller
+     * must not call that stale, only unknown. */
+    function planFreshness(snapshot) {
+      const nodes = snapshot?.eventNodes;
+      if (!Array.isArray(nodes)) return { planAt: 0, since: 0 };
+      let last = -1;
+      for (let index = nodes.length - 1; index >= 0; index -= 1) {
+        const node = nodes[index];
+        if (node?.kind === "tool-result" && node.name === "todo_write") {
+          last = index;
+          break;
+        }
+      }
+      if (last < 0) return { planAt: 0, since: 0 };
+      let since = 0;
+      for (let index = last + 1; index < nodes.length; index += 1) {
+        if (nodes[index]?.kind === "tool-result") since += 1;
+      }
+      const time = nodes[last]?.time;
+      return { planAt: typeof time === "number" ? time : 0, since };
+    }
+
     /** `0:07`, `1:23`, `1:02:03` — the compact form the pill has room for. */
     function formatClock(ms) {
       const total = Math.max(0, Math.floor(ms / 1000));
@@ -791,6 +857,8 @@ window.__ModuleLoader__.load({
       doneCount: 0,
       startedAt: 0,
       lastAt: 0,
+      planAt: 0,
+      since: 0,
     };
 
     /** Fallbacks so the header never crashes on a slot that lacks a capability:
@@ -809,19 +877,23 @@ window.__ModuleLoader__.load({
       const streaming = snapshot?.partial != null ? "1" : "0";
       const shown = steps.length > MAX_STEPS ? steps.slice(steps.length - MAX_STEPS) : steps;
       const span = turnSpan(snapshot);
+      const plan = planFreshness(snapshot);
       return `${running}\u0002${streaming}\u0002${doneToolCount(snapshot)}\u0002${
         String(span.startedAt) + ":" + String(span.lastAt)
-      }\u0002${String(steps.length)}\u0005${encodeSteps(shown)}`;
+      }\u0002${String(steps.length)}\u0005${encodeSteps(shown)}\u0002${
+        String(plan.planAt) + ":" + String(plan.since)
+      }`;
     }
 
     function parseViewKey(key) {
       if (typeof key !== "string" || key === "") return EMPTY_VIEW;
       const parts = key.split("\u0002");
-      if (parts.length !== 5) return EMPTY_VIEW;
+      if (parts.length !== 6) return EMPTY_VIEW;
       const colon = parts[3].indexOf(":");
       const startedAt = colon < 0 ? 0 : Number(parts[3].slice(0, colon)) || 0;
       const lastAt = colon < 0 ? 0 : Number(parts[3].slice(colon + 1)) || 0;
       const cut = parts[4].indexOf("\u0005");
+      const planCut = parts[5].indexOf(":");
       return {
         running: parts[0] === "" ? [] : parts[0].split("|"),
         streaming: parts[1] === "1",
@@ -830,6 +902,8 @@ window.__ModuleLoader__.load({
         lastAt,
         totalSteps: cut < 0 ? 0 : Number(parts[4].slice(0, cut)) || 0,
         steps: cut < 0 ? [] : decodeSteps(parts[4].slice(cut + 1)),
+        planAt: planCut < 0 ? 0 : Number(parts[5].slice(0, planCut)) || 0,
+        since: planCut < 0 ? 0 : Number(parts[5].slice(planCut + 1)) || 0,
       };
     }
 
@@ -873,6 +947,36 @@ window.__ModuleLoader__.load({
       const hiddenSteps = Math.max(0, totalSteps - steps.length);
       // The last step is the one in flight while anything is still running.
       const doneSteps = busy && totalSteps > 0 ? Math.max(0, totalSteps - 1) : totalSteps;
+      const hasPlan = list.length > 0;
+      const { total, done, doing, current } = stepStats(list);
+      const complete = hasPlan && done === total;
+      const lastStep = steps.length > 0 ? steps[steps.length - 1].label : "";
+      // What the turn is doing right now, read from the trajectory rather than
+      // from the plan. Always available, never out of date.
+      const liveState = busy
+        ? lastStep !== ""
+          ? lastStep
+          : names.length > 0
+            ? "正在" + toolLabel(names[0])
+            : view.streaming
+              ? "正在回复"
+              : "正在忙碌"
+        : lastStep !== ""
+          ? lastStep
+          : view.doneCount > 0
+            ? `本轮完成 ${view.doneCount} 项`
+            : "空闲";
+      // A plan the model stopped maintaining describes the past: it keeps one
+      // step lit while the turn moves through several more. From that point the
+      // pill follows the live action and leaves the plan to the popover, which
+      // says so explicitly. Unknown (write outside the window) is not stale.
+      const stale =
+        hasPlan &&
+        busy &&
+        view.planAt > 0 &&
+        view.since >= STALE_CALLS &&
+        Date.now() - view.planAt >= STALE_MS;
+      const trackPlan = hasPlan && !stale;
       const signature = [
         list.map((todo) => todo.status + "\u0000" + todo.content).join("\u0001"),
         busy ? "1" : "0",
@@ -883,6 +987,8 @@ window.__ModuleLoader__.load({
         String(view.doneCount),
         String(startedAt),
         String(lastAt),
+        stale ? "1" : "0",
+        liveState,
       ].join("\u0002");
 
       react.useEffect(() => {
@@ -899,6 +1005,8 @@ window.__ModuleLoader__.load({
           doneCount: view.doneCount,
           startedAt: startedAt,
           lastAt: lastAt,
+          stale: stale,
+          liveLabel: liveState,
           signature,
         });
       }, [signature]);
@@ -928,38 +1036,24 @@ window.__ModuleLoader__.load({
       // A popover left open must not survive a session switch.
       react.useEffect(() => () => patchProgress({ open: false }), []);
 
-      const hasPlan = list.length > 0;
-      const { total, done, doing, current } = stepStats(list);
-      const complete = hasPlan && done === total;
-      const lastStep = steps.length > 0 ? steps[steps.length - 1].label : "";
-      const now = hasPlan
+      const now = trackPlan
         ? current !== null
           ? current.content
           : complete
             ? "全部完成"
-            : ""
-        : busy
-          ? lastStep !== ""
-            ? lastStep
-            : names.length > 0
-              ? "正在" + toolLabel(names[0])
-              : view.streaming
-                ? "正在回复"
-                : "正在忙碌"
-          : lastStep !== ""
-            ? lastStep
-            : view.doneCount > 0
-              ? `本轮完成 ${view.doneCount} 项`
-              : "空闲";
-      const summary = hasPlan
+            : "计划待开始"
+        : liveState;
+      const summary = trackPlan
         ? complete
           ? `任务进度 ${done}/${total} · 全部完成`
           : `任务进度 ${done}/${total} · ${doing} 项进行中`
-        : totalSteps === 0
-          ? "本回合暂无进展 · 等待你的下一条指令"
-          : busy
-            ? `本回合进行中 · 已完成 ${doneSteps}/${totalSteps} 步`
-            : `本回合已完成 ${doneSteps}/${totalSteps} 步`;
+        : stale
+          ? `计划 ${done}/${total} 未更新 · ${liveState}`
+          : totalSteps === 0
+            ? "本回合暂无进展 · 等待你的下一条指令"
+            : busy
+              ? `本回合进行中 · 已完成 ${doneSteps}/${totalSteps} 步`
+              : `本回合已完成 ${doneSteps}/${totalSteps} 步`;
       // No ticking figure in the tooltip. The browser hides a native tooltip
       // whenever the title attribute changes and shows it again a moment later,
       // so a clock in here flickers once a second for as long as it is hovered.
@@ -971,8 +1065,8 @@ window.__ModuleLoader__.load({
       // say. The pill is a fixed-width control in a row of fixed-width
       // controls: a slot that appears and disappears would shift the whole row
       // of header chips each time a step lands.
-      const showBar = hasPlan || totalSteps > 0;
-      const cells = hasPlan
+      const showBar = trackPlan || totalSteps > 0;
+      const cells = trackPlan
         ? list.map((todo) => todo.status)
         : showBar
           ? barCells(totalSteps, doneSteps, busy)
@@ -989,6 +1083,9 @@ window.__ModuleLoader__.load({
           "data-open": store.open ? "true" : undefined,
           "data-complete": complete || (!hasPlan && !busy && totalSteps > 0) ? "true" : undefined,
           "data-busy": busy ? "true" : undefined,
+          // The plan is not tracking the turn: say so instead of pretending the
+          // lit step is the current one.
+          "data-stale": stale ? "true" : undefined,
           onClick: (event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             patchProgress({
@@ -1114,6 +1211,54 @@ window.__ModuleLoader__.load({
               ),
             ];
 
+      // The plan, as the model last wrote it — with its own grouping, so a
+      // stale list is still readable rather than thrown away.
+      const planBody = hasPlan
+        ? STEP_GROUPS.map((group) => {
+            const rows = todos.filter((todo) => todo.status === group.status);
+            if (rows.length === 0) return null;
+            return react.createElement(
+              "div",
+              { className: "mwProgGroup", key: group.status },
+              react.createElement(
+                "div",
+                { className: "mwProgGroupTitle" },
+                `${group.title} · ${rows.length}`,
+              ),
+              rows.map((todo, index) =>
+                react.createElement(
+                  "div",
+                  { className: "mwProgRow", key: String(index), "data-state": todo.status },
+                  react.createElement(
+                    "span",
+                    { className: "mwProgMark", "aria-hidden": "true" },
+                    group.mark,
+                  ),
+                  react.createElement("span", { className: "mwProgText" }, todo.content),
+                ),
+              ),
+            );
+          })
+        : [];
+
+      // Stale: show what is happening now first, then the plan underneath, and
+      // say which is which. Two lists are better than one wrong one.
+      const body = !hasPlan
+        ? liveBody
+        : store.stale
+          ? [
+              react.createElement(
+                "div",
+                { className: "mwProgNote", key: "stale" },
+                react.createElement(
+                  "span",
+                  { className: "mwProgNoteText" },
+                  `计划未更新 · 现在：${store.liveLabel || "—"}`,
+                ),
+              ),
+            ].concat(liveBody, planBody)
+          : planBody;
+
       return react.createElement(
         "div",
         {
@@ -1134,7 +1279,9 @@ window.__ModuleLoader__.load({
               "span",
               { className: "mwSub" },
               hasPlan
-                ? `${done}/${total} 已完成 · ${doing} 进行中`
+                ? store.stale
+                  ? `计划 ${done}/${total} · 未更新`
+                  : `${done}/${total} 已完成 · ${doing} 进行中`
                 : store.busy
                   ? `进行中 · 已完成 ${store.doneSteps}/${store.totalSteps} 步`
                   : `已完成 ${store.totalSteps} 步`,
@@ -1166,33 +1313,7 @@ window.__ModuleLoader__.load({
           react.createElement(
             "div",
             { className: "mwProgPopBody" },
-            hasPlan
-              ? STEP_GROUPS.map((group) => {
-                  const rows = todos.filter((todo) => todo.status === group.status);
-                  if (rows.length === 0) return null;
-                  return react.createElement(
-                    "div",
-                    { className: "mwProgGroup", key: group.status },
-                    react.createElement(
-                      "div",
-                      { className: "mwProgGroupTitle" },
-                      `${group.title} · ${rows.length}`,
-                    ),
-                    rows.map((todo, index) =>
-                      react.createElement(
-                        "div",
-                        { className: "mwProgRow", key: String(index), "data-state": todo.status },
-                        react.createElement(
-                          "span",
-                          { className: "mwProgMark", "aria-hidden": "true" },
-                          group.mark,
-                        ),
-                        react.createElement("span", { className: "mwProgText" }, todo.content),
-                      ),
-                    ),
-                  );
-                })
-              : liveBody,
+            body,
           ),
         ),
       );

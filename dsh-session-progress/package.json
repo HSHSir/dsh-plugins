@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-progress",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "private": true,
-  "description": "Two-row session header progress pill: current step and elapsed time over a full-width segmented bar.",
+  "description": "Two-row session header progress pill: current step and elapsed time over a full-width segmented bar, following the live action when the plan goes stale.",
   "type": "module",
   "exports": {
     ".": "./lib/index.js",
