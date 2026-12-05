@@ -489,6 +489,47 @@ export function apply(ctx, config) {
     return payload;
   };
 
+  /**
+   * 输入框价格胶囊用的轻量快照：只回「这个模型现在打成哪家、多少钱、是官网的百分之几」。
+   *
+   * 不复用 statusPayload：那是给设置页的整包（候选表、事件、配置全在里面），
+   * 输入框每次换模型调一次，几百 KB 的 JSON 会把打字卡住。
+   *
+   * `switchSeq` 是「已经发生过几次换商」的单调计数。前端只比对它的变化：
+   * 变了就立刻重拉，不等 20 秒轮询——但**不改变当前轮已发出的请求**，
+   * 因为换商对下一轮才生效，胶囊跟着变的意思是「下一轮会打成这家」。
+   */
+  const pricePayload = (provider, model) => {
+    if (!model) return { ok: false, error: '缺少 model' };
+    if (provider && !isManagedProvider(cfg, provider)) return { ok: false, unmanaged: true, provider, model };
+    let strategy = null;
+    try { strategy = switcher.strategyStatus(); } catch { strategy = null; }
+    const route = (strategy?.routes || []).find((row) => row.model === model
+      && (!provider || row.provider === provider)) || null;
+    const cny = Number.isFinite(route?.cnyPerMillion) ? route.cnyPerMillion : null;
+    const official = Number.isFinite(route?.officialCnyPerMillion) ? route.officialCnyPerMillion : null;
+    return {
+      ok: true,
+      enabled: cfg.enabled,
+      provider: provider || route?.provider || '',
+      model,
+      channelId: route?.channelId ?? null,
+      channelName: route?.channelName || '',
+      supplierName: route?.supplierName || '',
+      cnyPerMillion: cny,
+      officialCnyPerMillion: official,
+      ratio: cny != null && official ? cny / official : null,
+      actualRatio: Number.isFinite(route?.actualRatio) ? route.actualRatio : null,
+      cacheRate: Number.isFinite(route?.cacheRate) ? route.cacheRate : null,
+      cacheSource: route?.cacheSource || null,
+      latencyMs: Number.isFinite(route?.siteLatencyMs) ? route.siteLatencyMs : null,
+      mode: route?.mode || null,
+      preview: Boolean(route?.preview),
+      switchSeq: Number(switcher.switchSeq?.() || 0),
+      inFlight: Number(strategy?.activeRequests || 0),
+    };
+  };
+
   const configPayload = () => ({
     ok: true,
     version: VERSION,
@@ -606,6 +647,23 @@ export function apply(ctx, config) {
             }
           },
         }, 'a6-failover config'));
+
+        host.effect?.(() => host.webServer.register({
+          kind: 'exact',
+          path: '/a6-failover/price',
+          handler: async (request, response) => {
+            if (!isLocalRequest(request, host.webServer)) return sendJson(response, 403, { ok: false, error: 'local origin only' });
+            if (request.method !== 'GET') return sendJson(response, 405, { ok: false, error: 'GET only' });
+            try {
+              const base = new URL(request.url || '/', 'http://localhost');
+              const provider = String(base.searchParams.get('provider') || '');
+              const model = String(base.searchParams.get('model') || '');
+              sendJson(response, 200, pricePayload(provider, model));
+            } catch {
+              sendJson(response, 500, { ok: false, error: '读取价格失败' });
+            }
+          },
+        }, 'a6-failover price'));
 
         host.effect?.(() => host.webServer.register({
           kind: 'exact',

@@ -225,6 +225,71 @@ export function priceModel(merchantRaw, officialRaw, workload = DEFAULT_WORKLOAD
 }
 
 /**
+ * 实测真实成本比：拿**这台机器真的打出去的那堆 token**（缓存读 / 缓存写 / 未命中输入 / 输出）
+ * 分别乘商家报价与官方报价，得到「同样这堆 token，在官网要花多少」。
+ *
+ * 与 priceModel 的区别：priceModel 要先假设一个命中率与输出比（新商家只能猜），
+ * 这里一个假设都不用——命中率、输出比是这次请求自己长出来的。所以它是最硬的
+ * 「你到底比官网便宜还是贵」判据，前提只是这家真的有够多的真实样本。
+ *
+ * 缺价处理必须**对称**：某一侧缺 cacheRead 价就按该侧 input 价算（等于「缓存没折扣」），
+ * 两侧同规则，缺价不会凭空造出便宜或贵。
+ *
+ * @param {{inputMicros:number, outputMicros:number, cacheReadMicros:number, cacheWriteMicros:number}} merchantRaw
+ * @param {object} officialRaw
+ * @param {{cacheRead:number, cacheWrite:number, uncachedInput:number, output:number}} tokens
+ * @returns {{ok:boolean, code?:string, reason?:string, ratio:number,
+ *   merchantMicros:number, officialMicros:number, cacheHitRate:number, outputRatio:number}}
+ */
+export function actualCostRatio(merchantRaw, officialRaw, tokens) {
+  const m = pricesOf(merchantRaw);
+  const o = pricesOf(officialRaw);
+  if (m.input === null) return { ok: false, code: 'no-price', reason: '商家输入价缺失或无效' };
+  if (o.input === null) return { ok: false, code: 'no-official-price', reason: '官方输入价缺失或无效' };
+  const n = (value) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0 ? num : 0;
+  };
+  const cacheRead = n(tokens?.cacheRead);
+  const cacheWrite = n(tokens?.cacheWrite);
+  const uncached = n(tokens?.uncachedInput);
+  const output = n(tokens?.output);
+  const total = cacheRead + cacheWrite + uncached;
+  if (!(total > 0)) return { ok: false, code: 'no-usage', reason: '没有可用的实测 token 样本' };
+  // 对称兜底：缺哪一档就按自己的 input 价算，不让缺价影响谁贵谁便宜。
+  const readOf = (side) => (side.cacheRead === null ? side.input : side.cacheRead);
+  const writeOf = (side) => (side.cacheWrite === null ? side.input : side.cacheWrite);
+  const outOf = (side) => (side.output === null ? side.input : side.output);
+  const spend = (side) => (uncached * side.input
+    + cacheRead * readOf(side)
+    + cacheWrite * writeOf(side)
+    + output * outOf(side)) / MICROS_PER_UNIT;
+  const merchantMicros = spend(m);
+  const officialMicros = spend(o);
+  if (!(officialMicros > 0)) return { ok: false, code: 'invalid-blended-price', reason: '官方折算价为零' };
+  const ratio = merchantMicros / officialMicros;
+  if (!Number.isFinite(ratio) || ratio < 0) return { ok: false, code: 'invalid-blended-price', reason: '折算价超出可计算范围' };
+  return {
+    ok: true,
+    ratio,
+    merchantMicros,
+    officialMicros,
+    cacheHitRate: cacheRead / total,
+    outputRatio: output / total,
+  };
+}
+
+/**
+ * 实测真实成本比折算成「元 / 百万 token」：两侧都按这次实测的 token 结构折算。
+ * 只用于展示，与 actualCostRatio 同一基数。
+ */
+export function actualCnyPerMillion(priced, fx = 7.2) {
+  if (!priced?.ok) return null;
+  const rate = Number.isFinite(fx) && fx > 0 ? fx : 7.2;
+  return priced.merchantMicros * rate;
+}
+
+/**
  * 报价人话：给日志和报表用。
  * @param {ReturnType<typeof priceModel>} priced
  */

@@ -191,6 +191,56 @@ const keptRecheck = refreshCandidateCache(cheapCacheRow, recheckCfg,
 eq('实测命中高成本低→保留并更新 eff', keptRecheck !== null && keptRecheck.effRatio < 0.7, true);
 eq('无实测→沿用快照不误杀', refreshCandidateCache(cheapCacheRow, recheckCfg, new Map(), Date.now(), new Map()).effRatio, 0.22);
 
+// ---- 2c. 实测真实成本（账单口径）：比官网贵当场剔除，便宜才留 ----
+// 估算要先假设命中率与输出比，账单不用：这堆 token 是真的打出去的。
+{
+  const mkAct = (id, inputMicros, outputMicros, cacheMicros) => ({
+    channel_id: id, listing_id: id, model_name: 'm1',
+    input_price_micros: inputMicros, output_price_micros: outputMicros, cache_read_price_micros: cacheMicros,
+    official_price: { input_price_micros: 1000000, output_price_micros: 4000000, cache_read_price_micros: 20000 },
+    recent_p50_ms: 1200, last_test_response_ms: 1200, recent_success_rate: 9950, sample_count: 500,
+  });
+  const actCfg = normalizeConfig({});
+
+  // 标价 0.53 倍（估算过关），但实测输出占比 0.5 远高于假设的 3%：账单 15109 vs 官网 21180 = 0.713 → 超 0.7 线
+  const over = mkAct(9001, 100000, 3000000, 1000);
+  const overUsage = new Map([[9001, { samples: 5, rate: 0.9, cacheRead: 9000, cacheWrite: 0, uncachedInput: 1000, output: 5000 }]]);
+  const overVerdict = parseCandidates({ data: [{ channel_id: 9001, listings: [over] }] }, 'm1', actCfg, { measuredRates: overUsage });
+  eq('账单口径比官网贵 → 淘汰', overVerdict.candidates.length, 0);
+  eq('淘汰原因记为实测成本超线', Object.keys(overVerdict.rejected)[0], 'actual-over-70pct');
+
+  // 同一家商家，真实输出占比正常时账单 0.117 倍 → 保留，并带出 actualRatio
+  const good = mkAct(9002, 120000, 480000, 2000);
+  const goodUsage = new Map([[9002, { samples: 5, rate: 0.9, cacheRead: 9000, cacheWrite: 0, uncachedInput: 1000, output: 30 }]]);
+  const goodVerdict = parseCandidates({ data: [{ channel_id: 9002, listings: [good] }] }, 'm1', actCfg, { measuredRates: goodUsage });
+  eq('账单口径便宜 → 保留', goodVerdict.candidates.length, 1);
+  near('账单倍率按真实 token 折算', goodVerdict.candidates[0].actualRatio, 152.4 / 1300, 1e-9);
+  eq('账单样本数带出', goodVerdict.candidates[0].actualSamples, 5);
+
+  // 样本不够不判：只有 1 次请求时用它定罪会把刚试过的新商家冤死
+  // （这家按估算 0.678 过关；若真按那 1 次样本的账单算是 0.945，会被误杀）
+  const thinRow = mkAct(9005, 10000, 4000000, 1000);
+  const thin = new Map([[9005, { samples: 1, rate: 0.9, cacheRead: 9000, cacheWrite: 0, uncachedInput: 1000, output: 5000 }]]);
+  eq('样本不足不改判', parseCandidates({ data: [{ channel_id: 9005, listings: [thinRow] }] }, 'm1', actCfg, { measuredRates: thin }).candidates.length, 1);
+
+  // 刷新候选时同样按账单红线剔除：估算 0.53 过关的商家，真实高输出占比下账单 0.71
+  const snapRow = mkAct(9004, 100000, 3000000, 1000);
+  const snap = parseCandidates({ data: [{ channel_id: 9004, listings: [snapRow] }] }, 'm1', actCfg,
+    { measuredRates: new Map([[9004, { samples: 5, rate: 0.95 }]]) }).candidates[0];
+  eq('刷新前先入选', Boolean(snap), true);
+  eq('刷新时账单超线 → 剔除',
+    refreshCandidateCache(snap, actCfg, new Map([[9004, { samples: 5, rate: 0.9, cacheRead: 9000, cacheWrite: 0, uncachedInput: 1000, output: 5000 }]]), Date.now(), new Map()), null);
+
+  // 绝对红线：门槛被调松也不能选到 ≥ 官网的商家（0.9 倍标价，估算 4.4 倍成本）
+  const loose = normalizeConfig({ maxEffectiveRatio: 5, requireBelowOfficial: true });
+  eq('放宽门槛仍不选 ≥ 官网价',
+    parseCandidates({ data: [{ channel_id: 9003, listings: [mkAct(9003, 900000, 3600000, 18000)] }] }, 'm1', loose, {}).candidates.length, 0);
+  // 关掉红线才按门槛放行（调试用）
+  const off = normalizeConfig({ maxEffectiveRatio: 5, requireBelowOfficial: false });
+  eq('关掉红线后按门槛放行',
+    parseCandidates({ data: [{ channel_id: 9003, listings: [mkAct(9003, 900000, 3600000, 18000)] }] }, 'm1', off, {}).candidates.length, 1);
+}
+
 // ---- 3. 排序：实测命中率高的先上 ----
 // 缓存读价按官方一致的比例给（2%），这样 5% 命中率不会把真实成本推到门槛之外，
 // 这条用例只考察「同一价格下命中率决定成本」。
@@ -223,6 +273,28 @@ const withSite = parseCandidates(payload, 'm1', cfg, {
 const rankedSite = rankCandidates(withSite.candidates, cfg);
 eq('站点数据压过实测', rankedSite.find((c) => c.channelId === 1).cacheSource, 'site-rate');
 eq('没站点数据的仍用实测', rankedSite.find((c) => c.channelId === 2).cacheSource, 'measured');
+
+// ---- 3a. 实测过的便宜才算便宜：未实测的「看起来便宜」排在后面 ----
+{
+  const mkSort = (id, inputMicros, outputMicros, cacheMicros) => ({
+    channel_id: id, listing_id: id, model_name: 'm1',
+    input_price_micros: inputMicros, output_price_micros: outputMicros, cache_read_price_micros: cacheMicros,
+    official_price: { input_price_micros: 1000000, output_price_micros: 4000000, cache_read_price_micros: 20000 },
+    recent_p50_ms: 1000, last_test_response_ms: 1000, recent_success_rate: 9990, sample_count: 800,
+  });
+  // A 有 5 次真实账单（0.293），B 只有估算（0.195）——没惩罚时 B 靠「看起来便宜」赢
+  const a = mkSort(9101, 300000, 1200000, 5000);
+  const b = mkSort(9102, 40000, 160000, 500);
+  const measuredA = new Map([[9101, { samples: 5, rate: 0.9, cacheRead: 9000, cacheWrite: 0, uncachedInput: 1000, output: 30 }]]);
+  const cands = parseCandidates({
+    data: [{ channel_id: 9101, listings: [a] }, { channel_id: 9102, listings: [b] }],
+  }, 'm1', cfg, { measuredRates: measuredA }).candidates;
+  eq('两家都入选', cands.length, 2);
+  eq('有账单的那家成本项吃实测值', Number.isFinite(cands.find((c) => c.channelId === 9101).actualRatio), true);
+  eq('未实测的惩罚把它压到后面', rankCandidates(cands, cfg)[0].channelId, 9101);
+  eq('关掉惩罚后纯估算排序回到看起来便宜的那家',
+    rankCandidates(cands, normalizeConfig({ unmeasuredCostPenalty: 0 }))[0].channelId, 9102);
+}
 
 // ---- 3b. 门槛用真实成本，不是「官网同等命中率」 ----
 // 标价看着便宜（input 0.44 倍），但缓存读价只有 input 的 2%，实测几乎不命中 → 真实成本远超 0.7。

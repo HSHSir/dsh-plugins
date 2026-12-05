@@ -16,7 +16,7 @@
  * 缓存读价的比值打分。这个比值无需等待流量，且能区分相同折扣、实际报价不同的商家。
  */
 
-import { normalizeWorkload, priceModel, quotedCacheReadRatio } from './pricing.js';
+import { normalizeWorkload, priceModel, actualCostRatio, quotedCacheReadRatio } from './pricing.js';
 
 const COST_LOG_SCALE = 0.002;
 const CACHE_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -260,7 +260,55 @@ function measuredCacheOf(id, measured, cfg) {
 }
 
 function effectiveLimit(cfg) {
-  return Number.isFinite(cfg.maxEffectiveRatio) && cfg.maxEffectiveRatio >= 0 ? cfg.maxEffectiveRatio : 0.7;
+  const configured = Number.isFinite(cfg.maxEffectiveRatio) && cfg.maxEffectiveRatio >= 0 ? cfg.maxEffectiveRatio : 0.7;
+  // 绝对红线：无论门槛被调多松，都不选「实测成本 ≥ 官网」的商家。
+  // 这是本插件唯一不能让步的承诺——目标就是比官网便宜。
+  if (cfg.requireBelowOfficial !== false) {
+    const ceiling = Number.isFinite(cfg.officialCeilingRatio) && cfg.officialCeilingRatio > 0
+      ? cfg.officialCeilingRatio : 1;
+    return Math.min(configured, ceiling);
+  }
+  return configured;
+}
+
+function actualCostMinSamples(cfg) {
+  const configured = Number(cfg?.actualCostMinSamples);
+  return Number.isFinite(configured) ? Math.max(1, configured) : 3;
+}
+
+/**
+ * 这家商家的**实测真实成本比**：用我们真的打出去的那堆 token 分别乘商家价与官方价。
+ *
+ * 为什么不复用 priceModel：priceModel 要先假设命中率与输出比（新商家只能猜 0.2 / 0.03），
+ * 而这里一个假设都不用——命中率和输出比是请求自己长出来的。样本不够就返回 null，
+ * 交给估算口径，绝不拿一两次请求给商家定罪。
+ *
+ * @returns {{ok:boolean, ratio:number, merchantMicros:number, officialMicros:number,
+ *   cacheHitRate:number, outputRatio:number, samples:number}|null}
+ */
+export function actualCostOf(merchantRaw, officialRaw, usage, cfg) {
+  const samples = Number(usage?.samples || 0);
+  if (!(samples >= actualCostMinSamples(cfg))) return null;
+  const priced = actualCostRatio(merchantRaw, officialRaw, usage);
+  return priced.ok ? { ...priced, samples } : null;
+}
+
+/** 候选快照里的价格字段 → 实测比价用的 { merchantRaw, officialRaw }。 */
+function priceRawOf(candidate) {
+  return {
+    merchantRaw: {
+      inputMicros: candidate.inputMicros,
+      outputMicros: candidate.outputMicros,
+      cacheReadMicros: candidate.cacheReadMicros,
+      cacheWriteMicros: candidate.cacheWriteMicros,
+    },
+    officialRaw: {
+      inputMicros: candidate.officialInputMicros,
+      outputMicros: candidate.officialOutputMicros,
+      cacheReadMicros: candidate.officialCacheReadMicros,
+      cacheWriteMicros: candidate.officialCacheWriteMicros,
+    },
+  };
 }
 
 function normalizedCost(ratio, cfg) {
@@ -345,6 +393,32 @@ export function refreshCandidateCache(candidate, cfg, measured, now = Date.now()
   const rechecked = recheckEffectiveRatio(candidate, cfg, measured);
   if (!rechecked) return null;
   candidate = rechecked;
+  // 实测真实成本红线：样本够了就按「真打出去的 token」比一次官网价。
+  // 估算口径可能因为命中率假设偏乐观，账单口径不会——这条线就是「只用比官网便宜的」。
+  const usage = measured instanceof Map ? measured.get(candidate.channelId) : null;
+  const { merchantRaw, officialRaw } = priceRawOf(candidate);
+  const actual = actualCostOf(merchantRaw, officialRaw, usage, cfg);
+  if (actual && actual.ratio > effectiveLimit(cfg)) return null;
+  candidate = {
+    ...candidate,
+    actualRatio: actual ? actual.ratio : null,
+    actualSamples: actual ? actual.samples : 0,
+    actualMerchantMicros: actual ? actual.merchantMicros : null,
+    actualOfficialMicros: actual ? actual.officialMicros : null,
+  };
+  // 老快照没存官方折算价：按快照价格补一次，只为设置页能并排对比「这家的价 vs 官网价」。
+  // 只补展示字段，判门槛用的 effRatio 不动。
+  if (!Number.isFinite(candidate.officialCnyPerMillion) && Number.isFinite(officialRaw.inputMicros)) {
+    const priced = priceModel(merchantRaw, officialRaw, normalizeWorkload(cfg),
+      { merchantCacheHitRate: Number.isFinite(candidate.merchantCacheHitRate) ? candidate.merchantCacheHitRate : undefined });
+    if (priced.ok) {
+      candidate = {
+        ...candidate,
+        officialCnyPerMillion: priced.officialCnyPerMillion,
+        cnyPerMillion: Number.isFinite(candidate.cnyPerMillion) ? candidate.cnyPerMillion : priced.cnyPerMillion,
+      };
+    }
+  }
   // 实测的失败率与延迟每次重排都要刷新：它们比缓存快照变得快得多。
   const stat = stats instanceof Map ? stats.get(candidate.channelId) : null;
   // siteLatencyMs 是站点自己的值，这里不动它——只有本机实测首块延迟够样本时才用它覆盖，
@@ -469,6 +543,24 @@ export function classifyListing(item, channel, cfg, options = {}) {
 
   const priced = priceModel(item, official, listingWorkload, { merchantCacheHitRate: merchantCache.hit });
   if (!priced.ok) return { ok: false, reason: priced.code, priced };
+  // **实测真实成本红线**：这家要是有够多真实样本，就不再靠假设命中率估算——
+  // 直接拿「我们真打出去的 token 分布」乘两侧报价比一次。比官网贵就当场剔除，
+  // 这是「只用比官网便宜的商家」最硬的保证：估算是可能错的，账单不会。
+  const usageStat = options.measuredRates instanceof Map ? options.measuredRates.get(channelId) : null;
+  const actual = actualCostOf({
+    inputMicros: numericField(item.input_price_micros),
+    outputMicros: numericField(item.output_price_micros),
+    cacheReadMicros: numericField(item.cache_read_price_micros),
+    cacheWriteMicros: numericField(item.cache_write_price_micros),
+  }, {
+    inputMicros: numericField(official.input_price_micros),
+    outputMicros: numericField(official.output_price_micros),
+    cacheReadMicros: numericField(official.cache_read_price_micros),
+    cacheWriteMicros: numericField(official.cache_write_price_micros),
+  }, usageStat, cfg);
+  if (actual && actual.ratio > limit) {
+    return { ok: false, reason: `actual-over-${Math.round(limit * 100)}pct`, priced, actual };
+  }
   // 门槛与打分统一用**这家自己的真实成本倍率 priced.ratio（effRatio）**：
   // 商家报价 × 它自己的命中率（实测优先，没测过用 unmeasuredMerchantCacheHitRate）× 实测输出比。
   //
@@ -526,6 +618,11 @@ export function classifyListing(item, channel, cfg, options = {}) {
       // ratio = 只看 input 的标价倍率；effRatio = 实际用量折算后的倍率（判定与打分都用它）
       ratio: priced.categories.input,
       effRatio: priced.ratio,
+      // 实测真实成本比（够样本才有）：「比官网便宜吗」的最终判据，估算只作兜底
+      actualRatio: actual ? actual.ratio : null,
+      actualSamples: actual ? actual.samples : 0,
+      actualMerchantMicros: actual ? actual.merchantMicros : null,
+      actualOfficialMicros: actual ? actual.officialMicros : null,
       maxCategoryRatio: priced.maxCategoryRatio,
       cnyPerMillion: priced.cnyPerMillion,
       officialCnyPerMillion: priced.officialCnyPerMillion,
@@ -660,8 +757,17 @@ export function rankCandidates(candidates, cfg) {
 
   return candidates
     .map((candidate) => {
-      const costRatio = Number.isFinite(candidate.effRatio) ? candidate.effRatio : candidate.ratio;
-      const cost = Number.isFinite(costRatio) && costRatio >= 0 ? normalizedCost(costRatio, cfg) : 1;
+      // 成本优先吃**实测真实比**（账单口径），没有实测才退回估算 effRatio。
+      // 实测过的便宜才是真的便宜；没实测的只是「看起来便宜」。
+      const measuredRatio = Number.isFinite(candidate.actualRatio) ? candidate.actualRatio : null;
+      const costRatio = measuredRatio ?? (Number.isFinite(candidate.effRatio) ? candidate.effRatio : candidate.ratio);
+      let cost = Number.isFinite(costRatio) && costRatio >= 0 ? normalizedCost(costRatio, cfg) : 1;
+      // 未实测的成本惩罚：同一个标价，已经用账单证明便宜的那家排前面。
+      // 只影响排序、不影响门槛——门槛交给 classifyListing/refreshCandidateCache。
+      const unmeasuredPenalty = Number(cfg.unmeasuredCostPenalty);
+      if (measuredRatio === null && Number.isFinite(unmeasuredPenalty) && unmeasuredPenalty > 0) {
+        cost *= 1 + unmeasuredPenalty;
+      }
       const reliability = Math.min(Math.max(Number.isFinite(candidate.realFailRate)
         ? candidate.realFailRate : candidate.failRate, 0), 1);
       // 只认站点延迟；p50 是门槛用的历史值，不进这里。
@@ -694,7 +800,10 @@ export function trimCandidates(ranked, limit = 24) {
     supplierName: candidate.supplierName,
     ratio: Number((candidate.ratio ?? 0).toFixed(4)),
     effRatio: Number((candidate.effRatio ?? candidate.ratio ?? 0).toFixed(4)),
+    actualRatio: Number.isFinite(candidate.actualRatio) ? Number(candidate.actualRatio.toFixed(4)) : null,
+    actualSamples: Math.round(Number(candidate.actualSamples || 0)),
     cnyPerMillion: Number((candidate.cnyPerMillion ?? 0).toFixed(3)),
+    officialCnyPerMillion: Number.isFinite(candidate.officialCnyPerMillion) ? Number(candidate.officialCnyPerMillion.toFixed(3)) : null,
     p50Ms: candidate.p50Ms,
     siteLatencyMs: candidate.siteLatencyMs ?? null,
     siteLatencyOrigin: candidate.siteLatencyOrigin || 'none',

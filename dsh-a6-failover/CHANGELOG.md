@@ -1,3 +1,91 @@
+## 0.9.1 撤销 0.9.0 的策略持久化：重启即回到平台默认
+
+按用户要求还原：**重启 DSH 后就是平台默认策略**。
+
+- 移除 `store.policyMode()` / `setPolicyMode()` 与 `loadPolicy()`，策略重新只存在内存里，
+  启动必为 `platform`。
+- `startRecovery()` 恢复成无条件清账：每次启动都把该令牌下遗留的固定商家清掉，
+  让平台路由从干净状态开始。`beginRequest()` 同样恢复无条件 `ensurePlatform()`。
+- 保留 0.9.0 里唯一真正的改进：`setStrategy('platform')` 清理失败时不谎报「已恢复」，
+  而是把 `owned` 回填 `pendingRestore` 继续拦请求并抛错。
+- 设置页文案改为「重启 DSH 后一定回到这个状态」「智能路由只在本次运行有效」。
+- 测试：self-test 170 项、`node --test` 40/40；4 条用例按新旧语义两度改写的部分已
+  还原为「启动清理」的断言，其中一条只放宽为「最终清干净」而非「恰好清 1 次」。
+- **保留**：路由卡网格、价格胶囊、`switchSeq` 即时刷新，均不受本次撤销影响。
+
+## 0.9.0 平台默认就是平台默认：插件不再自动接管
+
+- **启动不再动平台**：`startRecovery()` 在平台默认模式下什么都不做——不遍历令牌、不 `listPins`、
+  不 `unpin`。以前它无条件跑 `ensurePlatform()` 把令牌下**所有**固定商家清掉（包括你在控制台
+  自己 pin 的渠道），这是「插件默认在切平台策略」的根源。现在的边界：只有本插件写下的 pin
+  （`ownedPins`）会被归还，别人的一概不碰。
+- **`beginRequest` 同样收口**：`manual=false` 时不再调 `ensurePlatform()`，只做「还自己的账」。
+  平台默认模式下一次控制面请求都不发。
+- **策略落盘**：新增 `store.policyMode()` / `setPolicyMode()`，选择存进 `state.json`。
+  以前策略只活在内存里，重启必然回到 platform，而启动清理又同时在动平台——两者叠在一起
+  才像「默认接管」。现在重启按你最后一次明确的选择恢复，默认 `platform`。
+- **显式切换仍然完整清理**：`setStrategy('platform')` 走 `startRecovery([], { force: true })`，
+  该清的照清；清不掉就抛错并把 `owned` 塞回 `pendingRestore`，继续拦受影响请求——
+  不会谎报「已恢复」然后带着旧 pin 静默跑。
+- 设置页在平台默认下明写「插件不动平台的固定商家，也不自动选商」；智能路由下明写
+  「已记住，重启后仍生效」。
+- 测试：self-test 177 项（新增 6 项策略落盘）、`node --test` 40/40，其中 4 条旧用例按新语义
+  重写——它们原本断言「启动清理 2 次控制面请求」，现在反过来断言「启动 0 次」。
+
+## 0.8.9 换商后胶囊立刻跟着变
+
+回答「中途智能路由换商家，胶囊会跟着变吗」：会，但 0.8.8 有两处不到位，已修。
+
+- 延迟：原来只靠 20 秒轮询，换完商最长要等 20 秒胶囊才更新。新增 `switcher.switchSeq()`（换商单调计数，
+  adopt / 自动 pin / 手动选商三处自增），`/a6-failover/price` 带上它；前端发现值变了立刻重拉，
+  并在 1.2 秒后再补一次，让「牌已经翻到下一家」后胶囊尽快收敛。20 秒轮询退化为纯兜底。
+- 语义：换商只对**下一轮**生效，正在跑的这一轮仍在旧商家上。胶囊悬停现在写「下一轮将打 #渠道」，
+  并在此刻有请求在跑时补一句「本轮请求已在旧商家上执行」，避免把新价看成本轮实际花费。
+- 测试：self-test 170 项、node --test 40/40、编码检查全绿；`switchSeq` 三个自增点与导出已静态校验。
+
+## 0.8.8 输入框价格胶囊：选中 a6 模型就显示「比官网便宜多少」
+
+- 新增 `conversation.input.right`（list 槽，加性）贡献：选中受管 a6 模型时，在发送按钮左侧显示一枚胶囊
+  `¥0.0129/M · 官网 7%`，绿色=比官网便宜、橙色=比官网贵；悬停显示渠道、官网同用量价、缓存命中与是否只是候选参考。
+- 不抢 `conversation.input.model.label`：那是 single 槽，dsh-connect-workbuddy 已用 priority -105 占用，
+  抢过去会把它顶掉。list 槽两边共存。
+- 新端点 `/a6-failover/price?provider=&model=`：只回这个模型的成本/官网价/比例/缓存/延迟几个数，
+  20 秒轮询；不复用整包 `/a6-failover/status`（几百 KB，会拖慢输入）。
+- 非受管模型、插件停用、取不到价格时整块不渲染，不占位也不报错。
+- 修复：胶囊之前整块不渲染。`conversation.input.right` 是 list 槽，ownerProps 为空对象（不传
+  provider/model），组件第一行就拿到 undefined 直接返回 null；`modelSelection` 也不是暴露给插件的
+  公开投影。现在改为读模型选择器在 trigger 上声明的 `data-provider-id` / `data-model-id`
+  （model-selection README 文档化的定位方式），并用 `role="menu/dialog/listbox/aria-modal"` 排除
+  菜单里同名属性的选项行，菜单打开时不会误读。
+- 测试：self-test 170 项、node --test 40/40、编码检查全绿。
+
+## 0.8.7 按真实账单比价：比官网贵就不选
+
+目标只有一个——**只用比官网便宜的商家**。0.8.6 之前的门槛全靠「假设命中率 × 报价」估算：
+新商家按 20% 命中率猜，老商家按实测命中率推。估算一旦乐观（真实输出占比远高于 3%、
+上游缓存根本没命中），看起来 0.5 倍官网价的商家，月底账单会比官网还贵。
+
+- 新增**实测真实成本比** `actualRatio`（pricing.actualCostRatio）：拿这台机器真的打出去的
+  token 分布（缓存读 / 缓存写 / 未命中输入 / 输出）分别乘商家报价与官方报价，直接比一次。
+  零假设——命中率、输出比都是请求自己长出来的，估算是可能错的，账单不会。
+- 门槛统一吃这个口径：`classifyListing` 与 `refreshCandidateCache` 在样本够时按 `actualRatio`
+  判 `maxEffectiveRatio`，超线当场剔除（reason=`actual-over-70pct`）；样本不足（默认 <3 次）
+  才退回估算，绝不一两次请求给新商家定罪。
+- 新增**绝对红线** `requireBelowOfficial`（默认开）：无论 `maxEffectiveRatio` 被调多松，
+  都不选成本 ≥ 官网的商家；`officialCeilingRatio`（默认 1）可与门槛取更严者。
+- 打分改为**实测优先**：有 `actualRatio` 就用它做成本项，没有才用估算 `effRatio`；
+  未实测商家额外乘 `unmeasuredCostPenalty`（默认 10%），把「看起来便宜」排到「已经证明便宜」后面。
+- state 的 usage 统计多带 `cacheRead / cacheWrite / uncachedInput / output` 原始 token 明细，
+  命中率与成本共用同一份数据，不再靠命中率反推。
+- 配置/设置持久化/状态接口同步：`requireBelowOfficial`、`officialCeilingRatio`、
+  `actualCostMinSamples`、`unmeasuredCostPenalty`，设置页可见。
+- 设置页「当前路由策略」改成卡片网格（`auto-fill minmax(290px,1fr)`，一行至少两列）：
+  每条路由只留模型名、商家/渠道、成本、缓存、延迟、速度六项，按钮缩成「选最佳 / 换一家」。
+- 成本行并排显示**预估官网成本**：`¥0.028 / 官网 ¥0.100（28%）`，一眼看出比官网便宜多少；
+  老快照缺官方折算价时按快照价格补算，不必等重新拉表。
+- 测试：self-test 170 项（新增 14 项：账单口径超线剔除、样本不足不判、刷新时剔除、
+  红线兜底、未实测惩罚翻转排序）、node --test 40/40、编码检查全绿。
+
 ## 0.8.6 工具数量超限 400 也允许换商
 
 - 现象：请求携带 342 个工具声明时，某些商家上游返回 400「Chat tools carries 342 declarations; the limit is 256」，插件当成永久错误直接判失败。

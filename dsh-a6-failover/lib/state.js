@@ -88,6 +88,12 @@ function usageStat(entry) {
     rate: Math.min(Math.max(cacheRead / promptTokens, 0), 1),
     samples: Number(entry.samples || 0),
     promptTokens,
+    // 原始 token 明细：真实成本比要用「这台机器真的打出去的 token 分布」，
+    // 不能只有命中率——命中率和输出比都是从这里推出来的，推回去会有精度损失。
+    cacheRead,
+    cacheWrite,
+    uncachedInput,
+    output,
     // 输出/输入比：同样标价下，输出贵三倍的商家实际花得更多。
     outputRatio: output > 0 ? output / promptTokens : 0,
     // 生成速度：只累加「同时拿到输出 token 数与这段耗时」的样本，否则比值没有意义。

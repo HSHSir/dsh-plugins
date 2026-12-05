@@ -121,6 +121,20 @@ export const DEFAULTS = Object.freeze({
    * 0.7 = 用户口径「超过官网 70% 直接忽略」。
    */
   maxEffectiveRatio: 0.7,
+  /**
+   * **绝对红线**：无论 maxEffectiveRatio 被调多松，都不选成本达到官网的商家。
+   * 目标是「只用比官网便宜的」，这条线不参与调参。设为 false 才放开（不推荐）。
+   */
+  requireBelowOfficial: true,
+  /** 红线本身：1 = 必须严格低于官网；0.8 = 必须至少便宜 20%。与 maxEffectiveRatio 取更严的那个。 */
+  officialCeilingRatio: 1,
+  /**
+   * 实测真实成本至少要几次真实请求才参与判定。
+   * 样本不够就退回估算口径（命中率假设），绝不一两次请求给商家定罪。
+   */
+  actualCostMinSamples: 3,
+  /** 未实测商家的成本惩罚系数（只影响排序）：0.1 = 排名成本项加 10%。 */
+  unmeasuredCostPenalty: 0.1,
   /** 实际用量配比：缓存命中率（DSH 长系统提示实测 99%）。 */
   cacheHitRate: 0.95,
   /**
@@ -364,6 +378,10 @@ export function normalizeConfig(raw = {}) {
     maxChannelsBytes: num(src.maxChannelsBytes, DEFAULTS.maxChannelsBytes, 1024),
     maxPriceRatio: num(src.maxPriceRatio, DEFAULTS.maxPriceRatio, 0),
     maxEffectiveRatio: num(src.maxEffectiveRatio, DEFAULTS.maxEffectiveRatio, 0, 100),
+    requireBelowOfficial: bool(src.requireBelowOfficial, DEFAULTS.requireBelowOfficial),
+    officialCeilingRatio: num(src.officialCeilingRatio, DEFAULTS.officialCeilingRatio, 0.01, 100),
+    actualCostMinSamples: num(src.actualCostMinSamples, DEFAULTS.actualCostMinSamples, 1, 500),
+    unmeasuredCostPenalty: num(src.unmeasuredCostPenalty, DEFAULTS.unmeasuredCostPenalty, 0, 10),
     cacheHitRate: num(src.cacheHitRate, DEFAULTS.cacheHitRate, 0, 1),
     officialCacheHitRate: num(src.officialCacheHitRate, num(src.cacheHitRate, DEFAULTS.cacheHitRate, 0, 1), 0, 1),
     // null = 用实测；填数字则固定该值
@@ -448,6 +466,10 @@ export function defaultsForForm() {
     takeOverExistingPin: d.takeOverExistingPin,
     channelCacheTtlMs: d.channelCacheTtlMs,
     maxEffectiveRatio: d.maxEffectiveRatio,
+    requireBelowOfficial: d.requireBelowOfficial,
+    officialCeilingRatio: d.officialCeilingRatio,
+    actualCostMinSamples: d.actualCostMinSamples,
+    unmeasuredCostPenalty: d.unmeasuredCostPenalty,
     cacheHitRate: d.cacheHitRate,
     officialCacheHitRate: d.officialCacheHitRate,
     merchantCacheHitRate: d.merchantCacheHitRate,

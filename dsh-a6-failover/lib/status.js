@@ -97,6 +97,10 @@ export function buildStatus({ cfg, store, switcher, version = '', now = Date.now
     },
     price: {
       maxEffectiveRatio: cfg.maxEffectiveRatio,
+      requireBelowOfficial: cfg.requireBelowOfficial,
+      officialCeilingRatio: cfg.officialCeilingRatio,
+      actualCostMinSamples: cfg.actualCostMinSamples,
+      unmeasuredCostPenalty: cfg.unmeasuredCostPenalty,
       cacheHitRate: cfg.cacheHitRate,
       officialCacheHitRate: cfg.officialCacheHitRate,
       merchantCacheHitRate: cfg.merchantCacheHitRate ?? 'measured',

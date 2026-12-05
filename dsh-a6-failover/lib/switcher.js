@@ -598,6 +598,10 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
   const owned = new Map(Object.entries(store.ownedPins()));
   /** 已经为「保留外部固定」记过事件的 route|channel，避免每次请求都往日志里刷同一条。 */
   const preservedPins = new Set();
+  /**
+   * 待归还的 pin：本插件自己写下的那些。启动时连同伴随的残留一起清理
+   * （见 startRecovery / ensurePlatform），重启后回到干净的平台默认。
+   */
   const pendingRestore = new Set(owned.keys());
   const sites = new Map();
   const generations = new Map();
@@ -605,8 +609,23 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
    *  「选最佳」重置并固定整条排序；「换一家」按这条排序依次往下取，保证第2/3/4家稳定。 */
   const manualOrder = new Map();
   let serial = 0;
+  /**
+   * 「已经发生过几次换商」的单调计数。
+   *
+   * 给前端做变化信号用：胶囊每次轮询带上它，值一变就立刻重拉，不用干等 20 秒。
+   * 只增加不重置——它是序号不是状态，前端只关心「和上次比变没变」。
+   */
+  let switchCount = 0;
+  const switchSeq = () => switchCount;
   let active = 0;
   let operations = 0;
+  /**
+   * 是否处于「智能路由」策略。**默认 false（平台默认）**，且**只在内存里**：
+   * 重启 DSH 后一定回到平台默认，这是设计如此——插件启动时会把遗留的
+   * 固定商家清干净，让平台路由从干净状态开始。
+   *
+   * manual=false 时插件不选商、不 pin，只在有自己留下的 pin 要还回去时清账。
+   */
   let manual = false;
   let policyEpoch = 0;
   let cleanup;
@@ -684,6 +703,13 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
     }
   }
 
+  /**
+   * 启动时的清账：**每次启动都执行**，把该令牌下遗留的固定商家清干净。
+   *
+   * 这是插件的既有设计，不再按策略分支：重启 DSH 后一律回到「平台默认策略」，
+   * 插件启动时先把自己和残留的 pin 清掉，让平台的路由从干净状态开始。
+   * 想再用智能换商，就在设置页点「切换到智能路由策略」。
+   */
   async function startRecovery(names = []) {
     if (!cfg.enabled || lifetime.signal.aborted) return;
     discover(names);
@@ -716,12 +742,42 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
     return knownRoutes.get(id);
   }
 
+  /** 重启后从持久状态里补回「被本插件管过的路由」，否则设置页整块空白。 */
+  function adoptKnownRoutes(snap) {
+    try {
+      for (const key of Object.keys(snap?.routes || {})) {
+        const [provider, ...rest] = key.split('|');
+        if (provider && rest.length) remember(provider, rest.join('|'));
+      }
+    } catch { /* 状态文件坏了就当没有 */ }
+  }
+
+  /** 没换过商家的路由：从候选表拿当前第一名当「参考价」，只用于展示。 */
+  function previewCandidateOf(snap, model) {
+    let best = null;
+    let bestAt = -1;
+    try {
+      for (const [key, row] of Object.entries(snap?.channels || {})) {
+        const modelOfKey = key.split('|').slice(1).join('|');
+        if (modelOfKey !== model || !Array.isArray(row?.candidates) || !row.candidates.length) continue;
+        if ((row.at || 0) <= bestAt) continue;
+        bestAt = row.at || 0;
+        best = row.candidates[0];
+      }
+    } catch { /* 忽略 */ }
+    return best;
+  }
+
   function strategyStatus() {
     for (const r of cfg.prewarmRoutes || []) remember(r.provider, r.model);
     for (const [key, r] of owned) {
       remember(r.provider, r.model);
       if (pendingRestore.has(key)) routePins.set(`${r.provider}|${r.model}`, key);
     }
+    // snapshot 会把状态深拷贝一次，整块只取一次，别每条路由都拿一遍。
+    let snap = null;
+    try { snap = typeof store.snapshot === 'function' ? store.snapshot() : null; } catch { snap = null; }
+    adoptKnownRoutes(snap);
     const routes = [...knownRoutes.values()].map(r => {
       const key = routePins.get(`${r.provider}|${r.model}`);
       const row = lastSwitch.get(key);
@@ -730,16 +786,21 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       const measured = row?.attribution ? store.channelStats(r.model, row.controlBase).get(row.channelId) : null;
       const cache = row?.attribution ? store.usageRates(r.model, row.controlBase).get(row.channelId) : null;
       const rate = Number.isFinite(cache?.rate) ? cache.rate : row?.cacheRate24h;
-      return { ...(row || {}), provider: r.provider, model: r.model, active: r.active, mode,
-        cacheRate: rate ?? null, cacheSource: Number.isFinite(cache?.rate) ? 'measured' : row?.cacheSource,
+      // 还没为这个模型换过商家：用候选表第一名补一份「参考价」，让卡片不至于是空的。
+      const preview = row ? null : previewCandidateOf(snap, r.model);
+      return { ...(row || preview || {}), provider: r.provider, model: r.model, active: r.active, mode,
+        preview: Boolean(!row && preview),
+        cacheRate: rate ?? preview?.cacheRate24h ?? null,
+        cacheSource: Number.isFinite(cache?.rate) ? 'measured' : (row?.cacheSource || preview?.cacheSource),
         // p50 只表示门槛口径；打分用的是 siteLatencyMs（站点最近实测，没有则 p50 兜底）。
-        p50Ms: measured?.latencySamples >= 2 ? measured.p50Ms : row?.realP50Ms ?? null,
-        latencySource: measured?.latencySamples >= 2 ? 'measured' : row?.latencySource,
-        siteLatencyMs: row?.siteLatencyMs ?? null,
-        siteLatencyOrigin: row?.siteLatencyOrigin ?? 'none',
+        p50Ms: measured?.latencySamples >= 2 ? measured.p50Ms : row?.realP50Ms ?? preview?.p50Ms ?? null,
+        latencySource: measured?.latencySamples >= 2 ? 'measured' : (row?.latencySource || preview?.latencySource),
+        siteLatencyMs: row?.siteLatencyMs ?? preview?.siteLatencyMs ?? null,
+        siteLatencyOrigin: row?.siteLatencyOrigin ?? preview?.siteLatencyOrigin ?? 'none',
         // 生成速度只有本机实测：站点不提供吞吐字段，宁可不显示也不拿 p50 反推。
-        tokensPerSecond: Number.isFinite(cache?.tokensPerSecond) && cache.tokensPerSecond > 0 ? cache.tokensPerSecond : null,
-        speedSamples: Math.round(Number(cache?.speedSamples || 0)) || 0 };
+        tokensPerSecond: Number.isFinite(cache?.tokensPerSecond) && cache.tokensPerSecond > 0 ? cache.tokensPerSecond
+          : (preview && Number.isFinite(preview.tokensPerSecond) ? preview.tokensPerSecond : null),
+        speedSamples: Math.round(Number(cache?.speedSamples || preview?.speedSamples || 0)) || 0 };
     });
     const merchants = [...owned.entries()].flatMap(([key, claim]) => {
       const row = lastSwitch.get(key);
@@ -884,7 +945,18 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       if (epoch !== policyEpoch) return strategyStatus();
       sweptTokens.clear();
       discover(routes.map(r => r.provider));
-      try { await startRecovery(); } finally { restoringAll = false; }
+      /**
+       * 清不掉时（控制面还活着但 unpin 失败）不能就这么返回「已经是平台默认」：
+       * 插件写下的 pin 还挂在站点上，后续请求会静默继续走那家商家。把 owned 里的
+       * 账单塞进 pendingRestore，让每个受影响请求重新尝试归还并继续拦，
+       * 行为与「恢复中」一致——用户可以重试切换。
+       */
+      try {
+        await startRecovery();
+      } catch (error) {
+        for (const key of owned.keys()) pendingRestore.add(key);
+        throw error;
+      } finally { restoringAll = false; }
     } else {
       discover(routes.map(r => r.provider));
       // 手动策略只改变模式，新请求才会固定该模型。
@@ -960,6 +1032,7 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
         generations.set(key, ++serial);
         const row = { ...candidate, mode: 'adopt', at: Date.now(), controlBase: site.controlBase, attribution: true };
         lastSwitch.set(key, row);
+        switchCount += 1; // 认领外部固定也算「现在打的是这家」
         store.logEvent({ type: 'pin-adopted', provider, model, channelId: row.channelId, effRatio: row.effRatio });
         return { ok: true, provider, model, ...row };
       }
@@ -999,6 +1072,8 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       }
       const row = { ...candidate, mode: 'pin', at: Date.now(), controlBase: site.controlBase, attribution: true };
       lastSwitch.set(key, row);
+      // 自动换商也计数：胶囊靠它知道「下一轮已经换成别家了」，立刻重拉，不等轮询。
+      switchCount += 1;
       if (!initial) store.noteSwitch(provider, model);
       store.logEvent({ type: 'pin', provider, model, channelId: row.channelId, effRatio: row.effRatio });
       return { ok: true, provider, model, ...row };
@@ -1077,10 +1152,12 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       const row = { ...candidate, mode: 'pin', at: Date.now(), controlBase: site.controlBase, attribution: true,
         selectionIndex: cursor + 1, selectionTotal: currentOrder?.order.length || rows.length, selectionMode: mode };
       lastSwitch.set(key, row);
+      switchCount += 1; // 手动选商/换一家也算一次换商：胶囊要立刻跟着变
       remember(provider, model).external = false;
       store.logEvent({ type: mode === 'next' ? 'manual-next' : 'manual-select-best', provider, model,
         channelId: row.channelId, from: pinned?.channelId || null, index: row.selectionIndex,
-        total: row.selectionTotal, effRatio: row.effRatio, cnyPerMillion: row.cnyPerMillion });
+        total: row.selectionTotal, effRatio: row.effRatio, cnyPerMillion: row.cnyPerMillion,
+        officialCnyPerMillion: row.officialCnyPerMillion });
       return { ok: true, provider, model, ...row };
     } catch (error) {
       // 固定失败：把序号退回，清掉刚写的账本，站点 pin 保持点击前的原样。
@@ -1197,6 +1274,7 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
 
   return { planSwitch, selectBest, beginRequest, startRecovery, setStrategy, strategyStatus, updateConfig,
     generation, resolveSite, resolveSiteByBase, resolveToken, badChannels, loadCandidates, pickCachedCandidates, ensureRefresh, activeChannel,
+    switchSeq,
     dispose() {
       clearTimeout(sweepRetry); clearTimeout(retryTimer); stopIdleTimer();
       if (channelsTimer) { clearInterval(channelsTimer); channelsTimer = null; }

@@ -119,6 +119,20 @@ window.__ModuleLoader__.load({
         "min": 0
       },
       {
+        "key": "requireBelowOfficial",
+        "label": "绝不选成本 ≥ 官网的商家",
+        "type": "bool",
+        "hint": "默认开。无论上面的上限调多松，成本达到官网价的商家一律不选——插件只承诺「比官网便宜」。"
+      },
+      {
+        "key": "actualCostMinSamples",
+        "label": "账单口径最少样本（次）",
+        "type": "number",
+        "hint": "默认 3。真实请求攒够这么多次后，改用「真打出去的 token 分布 × 两侧报价」直接比价，不再靠假设命中率估算；样本不够才退回估算，不会一两次请求就把新商家判死。",
+        "step": 1,
+        "min": 1
+      },
+      {
         "key": "proxyUrl",
         "label": "HTTP 代理地址",
         "type": "text",
@@ -261,6 +275,14 @@ window.__ModuleLoader__.load({
         "type": "number",
         "hint": "达到参考值记 1 倍延迟惩罚；达到 3 倍后封顶。",
         "step": 500,
+        "min": 0
+      },
+      {
+        "key": "unmeasuredCostPenalty",
+        "label": "未实测商家的成本惩罚",
+        "type": "number",
+        "hint": "默认 0.1（成本项加 10%）。同一个标价，已经有真实账单证明便宜的那家排在「看起来便宜」的前面；只影响排序，不影响门槛。填 0 关闭。",
+        "step": 0.05,
         "min": 0
       }
     ],
@@ -482,6 +504,7 @@ window.__ModuleLoader__.load({
       controlUnavailableMs: [0, 3600000], controlProbeMs: [5000, 600000],
       minContextWindowTokens: [0, 10000000],
       priceWeight: [0, 1000], reliabilityWeight: [0, 1000], latencyWeight: [0, 1000],
+      actualCostMinSamples: [1, 500], unmeasuredCostPenalty: [0, 10], officialCeilingRatio: [0.01, 100],
     };
     const isNumericField = (field) => field.type === 'number' || field.type === 'slider';
     for (const group of GROUPS) for (const field of group.fields) {
@@ -585,7 +608,8 @@ window.__ModuleLoader__.load({
         field.hint ? h('span', { style: S.hint }, field.hint) : null);
     }
 
-    const modeNames = { platform: '平台默认策略', auto: '智能路由（故障接管）', manual: '智能路由（手动）', restoring: '待恢复平台默认', 'awaiting-request': '等待该模型的新请求', unknown: '策略待确认' };
+    // 卡片右上角的空间只有半个格子，用短名；详细含义见下面的按钮与说明。
+    const modeNames = { platform: '平台默认', auto: '智能·自动', manual: '智能·手动', restoring: '恢复中', 'awaiting-request': '待请求', unknown: '待确认' };
 
     function Strategy({ strategy, version, enabled, reload }) {
       const [pending, setPending] = React.useState('');
@@ -624,33 +648,72 @@ window.__ModuleLoader__.load({
           h('button', { style: S.btnPrimary, disabled: !strategy || !!pending || (!enabled && target === 'smart'),
             onClick: () => change(target) }, pending ? '正在切换…' : target === 'platform' || legacy ? '切换到平台默认策略' : '切换到智能路由策略')),
         !strategy && h('div', { style: S.hint }, legacy ? '当前运行 v0.5.1。完全退出并重启 DSH 后，即可在这里一键切换。' : '请刷新状态或检查插件版本。'),
+        // 策略不落盘是设计：重启就回平台默认、插件顺手清账。写清楚省得每次重启都要猜。
+        strategy && !smart && !restoring && h('div', { style: { ...S.hint, marginTop: 6 } },
+          '平台默认：插件不选商。重启 DSH 后一定回到这个状态，并把上一轮留下的固定商家清干净。'),
+        strategy && (smart || restoring) && h('div', { style: { ...S.hint, marginTop: 6 } },
+          '智能路由只在本次运行有效；重启 DSH 后回到平台默认策略。'),
         error && h('div', { role: 'alert', style: S.err }, error),
+        !routes.length && h('div', { style: { ...S.hint, marginTop: 10 } },
+          '还没有路由记录：发一次走 A6 的请求，或在本页点「重新拉取」后再回来。'),
+        h('div', {
+          style: {
+            display: 'grid',
+            // 设置面板内容区实测约 540px：两列要 2×240+10=490 才放得下，
+            // 290px 会退回一列（正是上一版看着「和旧版一样」的原因）。
+            gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
+            gap: 8,
+            marginTop: 10,
+            alignItems: 'start',
+          },
+        },
         routes.map(r => {
           const source = { measured: '本机实测', 'site-rate': '站点统计' }[r.cacheSource];
           const busyReset = pending === `${r.provider}|${r.model}|reset`;
           const busyNext = pending === `${r.provider}|${r.model}|next`;
           const chosen = r.channelId ? `#${r.channelId}` : '未确认';
           const seq = r.selectionIndex ? ` · 第 ${r.selectionIndex}${r.selectionTotal ? `/${r.selectionTotal}` : ''} 家` : '';
-          return h('details', { key: `${r.provider}/${r.model}`, open: r.mode !== 'platform' },
-            h('summary', null, `${r.provider} / ${r.model} · ${modeNames[r.mode] || modeNames.unknown} · 当前 ${chosen}${seq} · 活跃 ${r.active ?? '—'}`),
-            h(KV, { rows: [
-              ['商家 / 渠道', [r.supplierName, r.channelName, r.channelId ? `#${r.channelId}` : null].filter(Boolean).join(' / ') || '未确认'],
-              ['预计成本 / 百万输入 token', money(r.cnyPerMillion)],
-              ['缓存命中率', source && Number.isFinite(r.cacheRate) ? `${pct(r.cacheRate)}（${source}）` : '无观测数据'],
-              ['首字延迟', Number.isFinite(r.siteLatencyMs) ? `${r.siteLatencyMs} ms（${({ 'site-test': '站点最近实测', 'p50-fallback': '站点统计兜底', 'measured-first-block': '本机实测', none: '无数据' })[r.siteLatencyOrigin] || '来源待确认'}）` : '无数据'],
-              ['生成速度', Number.isFinite(r.tokensPerSecond) && r.tokensPerSecond > 0
-                ? `${r.tokensPerSecond.toFixed(1)} token/s（本机实测${r.speedSamples ? ` ${r.speedSamples} 次` : ''}）`
-                : '暂无实测'],
-            ] }),
-            h('div', { style: { ...S.row, marginTop: 8, justifyContent: 'flex-start' } },
+          const officialCost = Number.isFinite(r.officialCnyPerMillion) ? r.officialCnyPerMillion : null;
+          const mineCost = Number.isFinite(r.cnyPerMillion) ? r.cnyPerMillion : null;
+          const costRatio = mineCost != null && officialCost ? mineCost / officialCost : null;
+          const speed = Number.isFinite(r.tokensPerSecond) && r.tokensPerSecond > 0
+            ? `${r.tokensPerSecond.toFixed(1)} token/s${r.speedSamples ? `（${r.speedSamples} 次）` : ''}`
+            : '暂无实测';
+          const latency = Number.isFinite(r.siteLatencyMs)
+            ? `${r.siteLatencyMs} ms（${({ 'site-test': '站点', 'p50-fallback': 'p50 兜底', 'measured-first-block': '本机', none: '无' })[r.siteLatencyOrigin] || '待确认'}）`
+            : '无数据';
+          const supplier = r.supplierName || (r.supplierId ? `Supplier ${r.supplierId}` : '');
+          return h('div', {
+            key: `${r.provider}/${r.model}`,
+            style: { border: '1px solid rgba(128,128,128,.24)', borderRadius: 10, padding: '9px 10px', minWidth: 0 },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 } },
+              h('strong', {
+                title: `${r.provider}/${r.model}`,
+                style: { fontFamily: 'ui-monospace, monospace', fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, r.model),
+              h('span', { style: { ...S.hint, whiteSpace: 'nowrap' } }, modeNames[r.mode] || '—')),
+            h('div', { style: { ...S.hint, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: [r.provider, chosen, r.supplierName, r.channelName].filter(Boolean).join(' / ') },
+              `${r.provider} · ${chosen}${seq}${supplier ? ` · ${supplier}` : ''}`),
+            h('div', { style: { ...S.kv, fontSize: 12, marginTop: 6 } },
+              h('span', { style: S.key }, '成本/百万'), h('span', { style: S.val },
+                mineCost == null ? '—' : money(mineCost)),
+              h('span', { style: S.key }, '官网对比'), h('span', { style: S.val },
+                officialCost == null ? '—'
+                  : `${money(officialCost)}${costRatio != null ? `（${pct(costRatio, 0)}）` : ''}${r.preview ? ' · 参考' : ''}`),
+              h('span', { style: S.key }, '缓存命中'), h('span', { style: S.val },
+                source && Number.isFinite(r.cacheRate) ? `${pct(r.cacheRate)}（${source}）` : '无观测'),
+              h('span', { style: S.key }, '首字延迟'), h('span', { style: S.val }, latency),
+              h('span', { style: S.key }, '生成速度'), h('span', { style: S.val }, speed)),
+            h('div', { style: { ...S.row, marginTop: 8, justifyContent: 'flex-start', gap: 8 } },
               h('button', { style: S.btnPrimary, disabled: (busyReset || busyNext) || !enabled,
                 onClick: () => pickBest(r.provider, r.model, 'reset') },
-                busyReset ? '正在选择…' : '选最佳商家'),
+                busyReset ? '选择中…' : '选最佳'),
               h('button', { style: S.btnPrimary, disabled: (busyReset || busyNext) || !enabled,
                 onClick: () => pickBest(r.provider, r.model, 'next') },
-                busyNext ? '正在换…' : '换一家'),
-              h('span', { style: S.hint }, '选最佳=重新排序从第1家起；换一家=沿该排序依次第2/3/4家')));
-        }));
+                busyNext ? '切换中…' : '换一家')));
+        })));
     }
 
     function Evidence({ events }) {
@@ -873,6 +936,9 @@ window.__ModuleLoader__.load({
             h(KV, {
               rows: [
                 ['实际 ≤ 官网', pct(price.maxEffectiveRatio, 0)],
+                ['绝不选 ≥ 官网价', price.requireBelowOfficial === false ? '关（只按上限）' : '开'],
+                ['账单口径', `样本 ≥ ${price.actualCostMinSamples ?? 3} 次后按真实 token 比价`],
+                ['未实测惩罚', `${Math.round((price.unmeasuredCostPenalty ?? 0) * 100)}%`],
                 ['缓存命中假设', pct(price.cacheHitRate, 0)],
                 ['输出/输入', pct(price.outputToInputRatio, 2)],
                 ['权重 成本/可靠性/延迟', `${price.priceWeight ?? '—'} / ${price.reliabilityWeight ?? '—'} / ${price.latencyWeight ?? '—'}`],
@@ -934,6 +1000,137 @@ window.__ModuleLoader__.load({
           '数据文件：', h('code', null, data.files?.state || ''), ' · ', h('code', null, data.files?.events || '')));
     }
 
+    // ---- 输入框价格胶囊 ----
+    /**
+     * 读「当前选中的模型」。
+     *
+     * 为什么读 DOM 而不是 props：`conversation.input.right` 是 list 槽，ownerProps 是
+     * 空对象（不传 provider/model）；`modelSelection` 也不是暴露给插件的公开投影
+     * （useProjection 只认 inbox / contextPressure / plan / goal / todos 等）。
+     * 而 model-selection 的 README 明确写了：它的标签 span 带 `data-provider-id` 与
+     * `data-model-id`，插件可以据此定位——这是文档化的定位方式，不是猜 class 名。
+     *
+     * 菜单打开时选项行也带这两个属性，所以只取「在 composer 里、可见」的那个：
+     * 从自己的挂载点往上找最近的公共祖先，再在其中查，菜单是 portal 到 body 的，不会误取。
+     */
+    function readSelection(node) {
+      const usable = (el) => {
+        const id = el.getAttribute('data-model-id');
+        const provider = el.getAttribute('data-provider-id');
+        if (!id || !provider) return null;
+        const rect = el.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0)) return null;
+        // 菜单里的选项行也带这两个属性（option placement），而且菜单是 portal 到
+        // body 的。先排掉菜单/弹层里的候选，只留 composer 的 trigger。
+        if (el.closest('[role="menu"], [role="dialog"], [role="listbox"], [aria-modal="true"]')) return null;
+        return { provider, model: id };
+      };
+      // 优先在自己这一层（composer 内）找：找到的就是当前 trigger。
+      for (let scope = node?.parentElement; scope && scope !== document.body; scope = scope.parentElement) {
+        const hit = [...scope.querySelectorAll('[data-model-id]')].map(usable).find(Boolean);
+        if (hit) return hit;
+      }
+      return [...document.querySelectorAll('[data-model-id]')].map(usable).find(Boolean) || null;
+    }
+
+    /**
+     * 选中 a6 中转模型时，在发送按钮左侧显示「这家/百万 / 官网百分之几」。
+     *
+     * 为什么挂在 `conversation.input.right`（提交按钮前的紧凑控件区，list 槽）而
+     * 不是 `conversation.input.model.label`：后者是 **single** 槽，dsh-connect-workbuddy
+     * 已经用 priority -105 占着它，抢过去只会把它顶掉；list 槽是加性的，两边共存。
+     *
+     * 数据来源是 `/a6-failover/price`：只回一个模型的几个数，绝不能拉整包状态
+     * （那会把打字卡住）。拿不到就整块不渲染，宁可少显示也不报错打扰用户。
+     */
+    function ModelPricePill(props) {
+      // props 里的 provider/model 只在宿主将来肯传时才有；现在为空，所以以 DOM 为准。
+      const [selection, setSelection] = React.useState(null);
+      const [data, setData] = React.useState(null);
+      const holder = React.useRef(null);
+
+      React.useEffect(() => {
+        const read = () => {
+          const next = readSelection(holder.current);
+          setSelection((prev) => (prev && next && prev.provider === next.provider && prev.model === next.model ? prev : next));
+        };
+        read();
+        // 只在 data-model-id 变化时触发：切模型/换会话才回调，打字不会。
+        const observer = new MutationObserver(read);
+        observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-model-id', 'data-provider-id'] });
+        const timer = setInterval(read, 3000);
+        return () => { observer.disconnect(); clearInterval(timer); };
+      }, []);
+
+      const providerId = selection?.provider || String(props?.provider?.id || '');
+      const modelId = selection?.model || String(props?.model?.id || props?.model?.name || '');
+
+      React.useEffect(() => {
+        if (!modelId) { setData(null); return undefined; }
+        let live = true;
+        // 记住上一次的换商序号：一变说明后端刚换过商家，立刻重拉，不干等轮询。
+        let lastSeq = null;
+        let fastTimer = null;
+        const load = () => {
+          getJson(`/a6-failover/price?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelId)}`)
+            .then((next) => {
+              if (!live) return;
+              if (!next || !next.ok) { setData(null); return; }
+              setData(next);
+              if (lastSeq !== null && next.switchSeq !== lastSeq) {
+                // 刚换过商：这个模型的牌子可能在几十毫秒后又变（下一家已固定），
+                // 补一次快查，让胶囊尽快收敛到新商家，而不是停在中间态。
+                if (fastTimer) clearTimeout(fastTimer);
+                fastTimer = setTimeout(() => { if (live) load(); }, 1200);
+              }
+              lastSeq = next.switchSeq;
+            })
+            .catch(() => { if (live) setData(null); });
+        };
+        load();
+        // 轮询是兜底：真正的换商由 switchSeq 变化触发上面那次快查。
+        const timer = setInterval(load, 20000);
+        return () => { live = false; clearInterval(timer); if (fastTimer) clearTimeout(fastTimer); };
+      }, [providerId, modelId]);
+
+      if (!data || !data.enabled || data.unmanaged) return h('span', { ref: holder, style: { display: 'none' } });
+      const cny = Number.isFinite(data.cnyPerMillion) ? data.cnyPerMillion : null;
+      const official = Number.isFinite(data.officialCnyPerMillion) ? data.officialCnyPerMillion : null;
+      const ratio = Number.isFinite(data.ratio) ? data.ratio : null;
+      // 一个数都没有就别占地方。
+      if (cny == null && ratio == null) return h('span', { ref: holder, style: { display: 'none' } });
+
+      const cheap = ratio != null && ratio < 1;
+      const tone = ratio == null ? 'rgba(128,128,128,.9)' : cheap ? '#2fbf71' : '#e0763c';
+      const parts = [];
+      if (cny != null) parts.push(`¥${cny < 0.01 ? cny.toFixed(4) : cny.toFixed(3)}/M`);
+      if (ratio != null) parts.push(`官网 ${(ratio * 100).toFixed(0)}%`);
+      const label = parts.join(' · ');
+      const title = [
+        data.channelId ? `下一轮将打 #${data.channelId}` : '当前商家未确认',
+        data.supplierName || data.channelName || '',
+        // 换商对「下一轮」生效：正在跑的这一轮仍在旧商家上，别让胶囊把这句吞掉。
+        data.inFlight > 0 ? '本轮请求已在旧商家上执行，胶囊显示的是下一轮将使用的商家' : '',
+        cny != null ? `预估 ${cny.toFixed(4)} 元/百万输入 token` : '',
+        official != null ? `官网同用量 ${official.toFixed(4)} 元/百万` : '',
+        ratio != null ? `是官网的 ${(ratio * 100).toFixed(1)}%` : '',
+        Number.isFinite(data.cacheRate) ? `缓存命中 ${(data.cacheRate * 100).toFixed(1)}%` : '',
+        data.preview ? '（未实测，按候选第一名估算）' : '',
+      ].filter(Boolean).join('\n');
+
+      return h('span', {
+        ref: holder,
+        title,
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 4,
+          padding: '1px 7px', marginRight: 4, borderRadius: 999,
+          border: `1px solid ${tone}`, color: tone,
+          fontSize: 11, lineHeight: 1.7, whiteSpace: 'nowrap',
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        },
+      }, label);
+    }
+
     function apply(ctx) {
       // 语言包：设置栏标题走 locale，和 dsh-computer-use-win 同一套写法
       const dictionaries = { zh: { nav: 'A6 换商家' }, en: { nav: 'A6 failover' } };
@@ -949,6 +1146,18 @@ window.__ModuleLoader__.load({
         label: () => t('nav'),
         locale: NS,
       }, Panel));
+
+      // 输入框价格胶囊：list 槽，加性，不会顶掉别人的贡献。
+      try {
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right',
+          id: 'a6-failover-price',
+          order: 4,
+          locale: NS,
+        }, ModelPricePill));
+      } catch (error) {
+        console.error('[a6-failover] 价格胶囊槽注册失败（不影响插件主体）：', error);
+      }
     }
 
     return { apply, inject: ['slots', 'locale'] };

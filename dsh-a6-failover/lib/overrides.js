@@ -16,7 +16,8 @@ export const EDITABLE_KEYS = Object.freeze([
   // 站点接入
   'enabled', 'providerPattern', 'providers', 'defaultControlBase', 'accessToken', 'userId', 'credentialSources',
   // 价格线
-  'maxEffectiveRatio', 'cacheHitRate', 'officialCacheHitRate', 'merchantCacheHitRate', 'unmeasuredMerchantCacheHitRate',
+  'maxEffectiveRatio', 'requireBelowOfficial', 'officialCeilingRatio', 'actualCostMinSamples', 'unmeasuredCostPenalty',
+  'cacheHitRate', 'officialCacheHitRate', 'merchantCacheHitRate', 'unmeasuredMerchantCacheHitRate',
   'outputToInputRatio', 'useMeasuredOutputRatio', 'outputRatioMinSamples', 'cacheWriteShare', 'assumeMissingCacheAsInput',
   'officialPriceOverride', 'maxPriceRatio',
   'proxyUrl', 'connectionMode', 'directProbeMs', 'channelsRefreshMs', 'channelsTimeoutMs',
@@ -39,7 +40,8 @@ export const EDITABLE_KEYS = Object.freeze([
 export const SECRET_KEYS = Object.freeze(['accessToken']);
 
 const NUMERIC = new Set([
-  'maxEffectiveRatio', 'cacheHitRate', 'officialCacheHitRate', 'merchantCacheHitRate', 'unmeasuredMerchantCacheHitRate',
+  'maxEffectiveRatio', 'officialCeilingRatio', 'actualCostMinSamples', 'unmeasuredCostPenalty',
+  'cacheHitRate', 'officialCacheHitRate', 'merchantCacheHitRate', 'unmeasuredMerchantCacheHitRate',
   'outputToInputRatio', 'outputRatioMinSamples', 'cacheWriteShare', 'maxPriceRatio',
   'priceWeight', 'reliabilityWeight', 'cacheWeight', 'cacheMeasureMinSamples', 'latencyWeight', 'successWeight', 'latencyRefMs', 'hardP50Ms', 'maxFailRate',
   'minContextWindowTokens',
@@ -51,7 +53,7 @@ const NUMERIC = new Set([
 const BOOLEAN = new Set([
   'enabled', 'assumeMissingCacheAsInput', 'switchOnThrown', 'switchOnFinishError', 'switchOnEmpty',
   'switchOnTruncated', 'preferFallbackWhenDegraded', 'fallbackToSmartRouting', 'takeOverExistingPin', 'verbose', 'logEvents',
-  'autoSwitchOnContextFailure', 'cacheFallbackDiscount', 'useMeasuredOutputRatio',
+  'autoSwitchOnContextFailure', 'cacheFallbackDiscount', 'useMeasuredOutputRatio', 'requireBelowOfficial',
 ]);
 
 export function overridesPath(dshHome) {
