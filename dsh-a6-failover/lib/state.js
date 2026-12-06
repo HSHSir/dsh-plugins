@@ -31,6 +31,21 @@ const OUTCOME_HALF_LIFE_MS = 24 * 3600 * 1000;
  */
 const CONTEXT_LIMIT_TTL_MS = 7 * 24 * 3600 * 1000;
 
+/**
+ * 候选缓存里**不该持久化**的派生价格字段。
+ *
+ * 它们是「原始单价 × 公式 × 汇率」算出来的结果，公式或汇率一变就过期。
+ * 展示时由 selector 的 `withCalibratedPrice()` 现算，文件里只该留原始单价。
+ * 历史上存过这些字段，造成「代码已更新、界面数字不变」——加载旧 state 时统一抹掉。
+ */
+const DERIVED_PRICE_FIELDS = Object.freeze([
+  'officialCnyPerMillion',
+  'merchantRealCnyPerMillion',
+  'officialPriceSource',
+  'officialDiscount',
+  'officialListedCnyPerMillion',
+]);
+
 export function resolveDshHome() {
   const fromEnv = String(process.env.DSH_HOME || '').trim();
   if (fromEnv) return fromEnv;
@@ -155,10 +170,32 @@ export function createStore({ dshHome = resolveDshHome(), logEvents = true, now 
   }
   if (!Array.isArray(state.switches)) state.switches = [];
 
+  /**
+   * 加载时就抹掉历史遗留的派生价格字段。
+   *
+   * 为什么在加载时做而不是等下次写盘：旧版把折算好的官网价写进了候选缓存，
+   * 如果只在 `setChannels` 时清，那些**还没刷新过**的模型会继续带着旧值显示——
+   * 用户重启后看到的依然是错数（这正是 2026-12-06 报的问题）。
+   * 在这里清掉，内存与磁盘都立刻一致，配合 `withCalibratedPrice()` 现算即可。
+   */
+  let prunedCount = 0;
+  for (const row of Object.values(state.channels || {})) {
+    for (const candidate of row?.candidates || []) {
+      // 候选可能是 null/undefined（旧文件被手工改过、或写一半崩了），跳过别炸
+      if (!candidate || typeof candidate !== 'object') continue;
+      for (const field of DERIVED_PRICE_FIELDS) {
+        if (Object.hasOwn(candidate, field)) { delete candidate[field]; prunedCount += 1; }
+      }
+    }
+  }
+
   let dirty = false;
   let flushTimer = null;
   let disposed = false;
   let eventBytes;
+
+  // 清理过旧派生字段就把文件重写一遍，别每次启动都重做、也别让磁盘继续留着旧值。
+  if (prunedCount > 0) dirty = true;
 
   function record(bucket, key, value, maxEntries = 256) {
     delete bucket[key];
@@ -307,7 +344,46 @@ export function createStore({ dshHome = resolveDshHome(), logEvents = true, now 
       return row;
     },
     setChannels(controlBase, model, candidates, meta = {}) {
-      record(state.channels, `${controlBase}|${model}`, { at: now(), candidates, ...meta }, 32);
+      /**
+       * 落盘前剔掉派生价格：缓存只留事实（原始单价、汇率、评分）。
+       *
+       * 这一步是「改了公式界面立刻变」的关键——只要文件里不存折算好的价，
+       * 就不可能出现「代码新、数字旧」。`trimCandidates()` 已经不再产出这些字段，
+       * 这里再兜一层，防止别的调用方把完整候选对象塞进来。
+       */
+      const facts = (Array.isArray(candidates) ? candidates : []).map((candidate) => {
+        if (!candidate || typeof candidate !== 'object') return candidate;
+        // 先判断有没有要删的字段，避免无谓地复制整个对象
+        if (!DERIVED_PRICE_FIELDS.some((field) => Object.hasOwn(candidate, field))) return candidate;
+        const clean = { ...candidate };
+        for (const field of DERIVED_PRICE_FIELDS) delete clean[field];
+        return clean;
+      });
+      record(state.channels, `${controlBase}|${model}`, { at: now(), candidates: facts, ...meta }, 32);
+    },
+    /**
+     * 清掉候选缓存里的「派生价格字段」。
+     *
+     * 官网价是「原始单价 × 标准公式 × 汇率」算出来的，存下来就一定会过期：
+     * 公式改了、汇率变了，文件里那份旧值还在，界面就会显示错数
+     * （2026-12-06 的真实故障：代码已更新，界面仍是 ¥0.378）。
+     *
+     * 现在由 `withCalibratedPrice()` 在展示时现算，缓存只需要原始单价。
+     * 这个函数在加载旧 state 时跑一次，把历史遗留的派生字段抹掉。
+     *
+     * @returns {number} 清掉的字段数
+     */
+    pruneDerivedPrices() {
+      let removed = 0;
+      for (const row of Object.values(state.channels || {})) {
+        for (const candidate of row?.candidates || []) {
+          if (!candidate || typeof candidate !== 'object') continue;
+          for (const field of DERIVED_PRICE_FIELDS) {
+            if (Object.hasOwn(candidate, field)) { delete candidate[field]; removed += 1; }
+          }
+        }
+      }
+      return removed;
     },
     /**
      * 所有已缓存的控制面 → { model: rows } 视图，供后台定时刷新遍历。

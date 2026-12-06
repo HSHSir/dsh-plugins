@@ -19,7 +19,9 @@ import { createBaseURLResolver } from './settings-probe.js';
 import { buildStatus } from './status.js';
 import { installDeliveryCheck } from './delivery.js';
 import { VERSION } from './version.js';
-import { controlOrigin } from './a6.js';
+import { a6Request, controlOrigin } from './a6.js';
+import { createLedger, median } from './ledger.js';
+import { OFFICIAL_DISCOUNT } from './official.js';
 import {
   clearOverrides, forDisplay, loadOverrides, mergeOverrides, overridesPath, saveOverrides,
 } from './overrides.js';
@@ -46,6 +48,30 @@ export function apply(ctx, config) {
     if (cfg.verbose) console.warn(`[a6-failover] ${text}`);
   };
   const store = createStore({ dshHome, logEvents: () => cfg.logEvents });
+
+  /**
+   * 站点真实账单。胶囊上的价格和「本次会话花了多少」都从这里来，
+   * 而不是拿候选表的单价去估——估算会漏掉地板价、渠道倍率和站点缓存命中。
+   * 详见 lib/ledger.js 文件头（含 398 条真实日志的校验过程）。
+   */
+  const ledger = createLedger({
+    cfg: { defaultControlBase: cfg.defaultControlBase, userId: cfg.userId, proxyUrl: cfg.proxyUrl },
+    log,
+  });
+  /** 会话记账。每次 DSH 启动记一个基线日志 id，之后只累计比它新的记录。 */
+  let sessionBaselineId = null;
+  const sessionStartedAt = Date.now();
+  /** 拉账单用的一次性 requester：复用 a6Request 的代理/凭据/超时。 */
+  const ledgerRequest = (path, options = {}) => a6Request({
+    controlBase: cfg.defaultControlBase,
+    accessToken: cfg.accessToken,
+    userId: cfg.userId,
+    proxyUrl: cfg.proxyUrl,
+    connectionMode: cfg.connectionMode,
+    directProbeMs: cfg.directProbeMs,
+    path,
+    ...options,
+  });
 
   installDeliveryCheck(ctx, { store, isManaged: provider => cfg.enabled && isManagedProvider(cfg, provider) });
 
@@ -490,7 +516,15 @@ export function apply(ctx, config) {
   };
 
   /**
-   * 输入框价格胶囊用的轻量快照：只回「这个模型现在打成哪家、多少钱、是官网的百分之几」。
+   * 输入框价格胶囊用的轻量快照。
+   *
+   * 数据分两层，越权重的越可信：
+   *   1) **实测层**（首发）：站点 /api/log/self 的最近调用记录。单价用
+   *      `marketplace_price_input_micros` 折算，金额用 `quota` 实扣——这不是估算，
+   *      是站点已经扣掉的钱。样本不足才退化到下一层。
+   *   2) **候选层**（兜底）：候选表里的报价，标注 `priceSource: 'quote'`。
+   *
+   * 另外给「本次会话花了多少」：以启动时的日志 id 为基线累加实扣 quota。
    *
    * 不复用 statusPayload：那是给设置页的整包（候选表、事件、配置全在里面），
    * 输入框每次换模型调一次，几百 KB 的 JSON 会把打字卡住。
@@ -506,27 +540,74 @@ export function apply(ctx, config) {
     try { strategy = switcher.strategyStatus(); } catch { strategy = null; }
     const route = (strategy?.routes || []).find((row) => row.model === model
       && (!provider || row.provider === provider)) || null;
-    const cny = Number.isFinite(route?.cnyPerMillion) ? route.cnyPerMillion : null;
-    const official = Number.isFinite(route?.officialCnyPerMillion) ? route.officialCnyPerMillion : null;
+
+    // ---- 实测层：站点真实账单 ----
+    const measured = ledger.settledFor(model, { samples: 8 });
+    const session = sessionBaselineId == null ? null : ledger.spentSince(sessionBaselineId);
+
+    const quoteCny = Number.isFinite(route?.cnyPerMillion) ? route.cnyPerMillion : null;
+    const quoteOfficial = Number.isFinite(route?.officialCnyPerMillion) ? route.officialCnyPerMillion : null;
+
+    /**
+     * 官网价：**必须和设置页卡片用同一个数**。
+     *
+     * 优先级：路由层已校准的值 > 账单层混合价 × 校准系数。
+     * 账单层的 `officialCnyPerMillion` 是「官方挂牌混合价」，还没乘校准系数，
+     * 直接拿来用会比卡片高出 1/0.598 ≈ 1.67 倍。
+     */
+    const cny = measured?.cnyPerMillion ?? quoteCny;
+    const official = quoteOfficial
+      ?? (Number.isFinite(measured?.officialCnyPerMillion)
+        ? measured.officialCnyPerMillion * OFFICIAL_DISCOUNT
+        : null);
+    const priceSource = measured ? 'log' : (quoteCny != null ? 'quote' : 'none');
+    // 比率也按同一口径重算，别混用账单层的「纯输入价比」
+    const ratio = cny != null && official ? cny / official : null;
+
     return {
       ok: true,
       enabled: cfg.enabled,
       provider: provider || route?.provider || '',
       model,
-      channelId: route?.channelId ?? null,
+      channelId: measured?.channelId ?? route?.channelId ?? null,
       channelName: route?.channelName || '',
-      supplierName: route?.supplierName || '',
+      supplierName: measured?.supplierName || route?.supplierName || '',
       cnyPerMillion: cny,
+      // 三档单价单独给出：悬停时能看到综合价是怎么来的
+      inputCnyPerMillion: measured?.inputCnyPerMillion ?? null,
+      outputCnyPerMillion: measured?.outputCnyPerMillion ?? null,
+      cacheReadCnyPerMillion: measured?.cacheReadCnyPerMillion ?? null,
+      // 综合价用的缓存命中率（账本实测中位数）
+      cacheHitRate: measured?.cacheHit ?? null,
       officialCnyPerMillion: official,
-      ratio: cny != null && official ? cny / official : null,
+      // 官网价的口径说明，界面据此标注来源，别再让人猜
+      officialPriceSource: Number.isFinite(quoteOfficial) ? (route?.officialPriceSource || 'calibrated') : 'ledger',
+      officialDiscount: route?.officialDiscount ?? null,
+      ratio,
+      priceSource,
+      measuredSamples: measured?.samples ?? 0,
+      measuredAt: measured?.lastAt ?? null,
+      flooredShare: measured?.flooredShare ?? null,
       actualRatio: Number.isFinite(route?.actualRatio) ? route.actualRatio : null,
-      cacheRate: Number.isFinite(route?.cacheRate) ? route.cacheRate : null,
-      cacheSource: route?.cacheSource || null,
+      cacheRate: measured?.cacheHit ?? (Number.isFinite(route?.cacheRate) ? route.cacheRate : null),
+      cacheSource: measured ? 'log' : (route?.cacheSource || null),
       latencyMs: Number.isFinite(route?.siteLatencyMs) ? route.siteLatencyMs : null,
       mode: route?.mode || null,
       preview: Boolean(route?.preview),
       switchSeq: Number(switcher.switchSeq?.() || 0),
       inFlight: Number(strategy?.activeRequests || 0),
+      // ---- 本次会话实账 ----
+      session: session ? {
+        cny: session.cny,
+        requests: session.requests,
+        promptTokens: session.promptTokens,
+        outputTokens: session.outputTokens,
+        cacheTokens: session.cacheTokens,
+        lastAt: session.lastAt,
+        startedAt: sessionStartedAt,
+      } : null,
+      ledger: ledger.snapshot(),
+      exchangeRate: ledger.units?.usdRate ?? null,
     };
   };
 
@@ -658,6 +739,25 @@ export function apply(ctx, config) {
               const base = new URL(request.url || '/', 'http://localhost');
               const provider = String(base.searchParams.get('provider') || '');
               const model = String(base.searchParams.get('model') || '');
+              if (!model) return sendJson(response, 400, { ok: false, error: '缺少 model' });
+              if (provider && !isManagedProvider(cfg, provider)) {
+                return sendJson(response, 200, { ok: false, unmanaged: true, provider, model });
+              }
+              /**
+               * 账单按需刷新，但**不让输入框等它**：
+               * 日志接口正常几百毫秒，站点慢时会几十秒。先用上次的缓存回一版
+               * （前端随后照旧轮询），后台再补一次。这样打字永远不会被账单拖住。
+               */
+              if (cfg.enabled) {
+                const age = Date.now() - (ledger.fetchedAt || 0);
+                if (age > 20000) {
+                  void ledger.refresh(ledgerRequest, { pages: 4 }).then((result) => {
+                    if (!result.ok) return;
+                    // 首次拿到数据时定基线：此前已有的日志不算「本次会话」。
+                    if (sessionBaselineId == null) sessionBaselineId = ledger.maxId();
+                  }).catch(() => {});
+                }
+              }
               sendJson(response, 200, pricePayload(provider, model));
             } catch {
               sendJson(response, 500, { ok: false, error: '读取价格失败' });

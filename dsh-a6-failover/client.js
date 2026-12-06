@@ -674,7 +674,18 @@ window.__ModuleLoader__.load({
           const chosen = r.channelId ? `#${r.channelId}` : '未确认';
           const seq = r.selectionIndex ? ` · 第 ${r.selectionIndex}${r.selectionTotal ? `/${r.selectionTotal}` : ''} 家` : '';
           const officialCost = Number.isFinite(r.officialCnyPerMillion) ? r.officialCnyPerMillion : null;
-          const mineCost = Number.isFinite(r.cnyPerMillion) ? r.cnyPerMillion : null;
+          /**
+           * 商家成本必须和官网用**同一口径**（都按标准配比混合、同一个汇率），
+           * 否则比率就是两个不同单位在相除。
+           *
+           * 之前用 `cnyPerMillion`（pricing.js 的老混合价，汇率写死 7.2），
+           * 而官网价用校准公式（汇率 6.6706）。实测某渠道两者差 13.1 倍，
+           * 于是卡片显示「15%」而真实是「1.1%」——这就是用户看到的不一致。
+           * 现在优先用 `merchantRealCnyPerMillion`，老缓存没有才退回旧字段。
+           */
+          const mineCost = Number.isFinite(r.merchantRealCnyPerMillion)
+            ? r.merchantRealCnyPerMillion
+            : (Number.isFinite(r.cnyPerMillion) ? r.cnyPerMillion : null);
           const costRatio = mineCost != null && officialCost ? mineCost / officialCost : null;
           const speed = Number.isFinite(r.tokensPerSecond) && r.tokensPerSecond > 0
             ? `${r.tokensPerSecond.toFixed(1)} token/s${r.speedSamples ? `（${r.speedSamples} 次）` : ''}`
@@ -699,7 +710,30 @@ window.__ModuleLoader__.load({
             h('div', { style: { ...S.kv, fontSize: 12, marginTop: 6 } },
               h('span', { style: S.key }, '成本/百万'), h('span', { style: S.val },
                 mineCost == null ? '—' : money(mineCost)),
-              h('span', { style: S.key }, '官网对比'), h('span', { style: S.val },
+              h('span', {
+                style: S.key,
+                title: '同一批 token 在 DeepSeek 官网要花多少。\n'
+                  + '按官网真实账单（近 30 天 ¥15.99 / 324,561,581 tokens）校准，'
+                  + '不是你站点的挂牌价直算。',
+              }, '官网真实价'), h('span', {
+                style: S.val,
+                title: [
+                  r.officialPriceSource === 'calibrated'
+                    ? `官网真实价 ¥${(officialCost ?? 0).toFixed(6)}/百万输入`
+                    : '没有校准数据，退回挂牌价直算',
+                  Number.isFinite(r.officialListedCnyPerMillion)
+                    ? `挂牌价直算 ¥${r.officialListedCnyPerMillion.toFixed(4)}`
+                    : '',
+                  Number.isFinite(r.officialDiscount)
+                    ? `校准系数 ${(r.officialDiscount * 100).toFixed(1)}%`
+                    : '',
+                  // 汇率是乘数：不写出来，用户没法核对为什么两个价差那么多
+                  Number.isFinite(r.effectiveFx) ? `汇率 ${r.effectiveFx}` : '',
+                  Number.isFinite(r.merchantRealCnyPerMillion)
+                    ? `商家同口径 ¥${r.merchantRealCnyPerMillion.toFixed(6)}`
+                    : '',
+                ].filter(Boolean).join('\n'),
+              },
                 officialCost == null ? '—'
                   : `${money(officialCost)}${costRatio != null ? `（${pct(costRatio, 0)}）` : ''}${r.preview ? ' · 参考' : ''}`),
               h('span', { style: S.key }, '缓存命中'), h('span', { style: S.val },
@@ -780,37 +814,45 @@ window.__ModuleLoader__.load({
         ...prev,
         notice: '',
         values: { ...(prev.values || {}), [key]: value },
+        // 标记「有一次待保存的改动」：effect 只认这个计数器，不认识具体字段，
+        // 所以连续改多个字段也只会触发一次提交（最后一次）。
+        autoSave: Date.now(),
       }));
+
+      /** 组装并校验要提交的 payload。抽出来给「自动保存」和「手动重试」共用。 */
+      const buildPayload = () => {
+        const payload = { ...(form.values || {}) };
+        for (const field of ALL_FIELDS) {
+          if (!isNumericField(field)) continue;
+          const raw = payload[field.key];
+          if (raw === '' || raw === undefined || raw === null) { delete payload[field.key]; continue; }
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed)) throw new Error(`${field.label} 不是数字`);
+          if (parsed < field.min || parsed > field.max) throw new Error(`${field.label}应在 ${field.min}～${field.max} 之间`);
+          payload[field.key] = parsed;
+        }
+        if (typeof payload.fallbackRoutes === 'string') {
+          payload.fallbackRoutes = payload.fallbackRoutes.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+            const slash = line.indexOf('/');
+            if (slash <= 0 || slash === line.length - 1) throw new Error('备用路由格式应为 provider/model');
+            const provider = line.slice(0, slash).trim();
+            const model = line.slice(slash + 1).trim();
+            if (!provider || !model) throw new Error('备用路由的 provider 和 model 都不能为空');
+            return { provider, model };
+          });
+        }
+        if (payload.providers && typeof payload.providers === 'string') {
+          payload.providers = payload.providers.split(/[,，\s]+/).filter(Boolean);
+        }
+        return payload;
+      };
 
       const save = async () => {
         setForm((prev) => ({ ...prev, saving: true, error: '', notice: '' }));
         try {
-          const payload = { ...(form.values || {}) };
-          for (const field of ALL_FIELDS) {
-            if (!isNumericField(field)) continue;
-            const raw = payload[field.key];
-            if (raw === '' || raw === undefined || raw === null) { delete payload[field.key]; continue; }
-            const parsed = Number(raw);
-            if (!Number.isFinite(parsed)) throw new Error(`${field.label} 不是数字`);
-            if (parsed < field.min || parsed > field.max) throw new Error(`${field.label}应在 ${field.min}～${field.max} 之间`);
-            payload[field.key] = parsed;
-          }
-          if (typeof payload.fallbackRoutes === 'string') {
-            payload.fallbackRoutes = payload.fallbackRoutes.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
-              const slash = line.indexOf('/');
-              if (slash <= 0 || slash === line.length - 1) throw new Error('备用路由格式应为 provider/model');
-              const provider = line.slice(0, slash).trim();
-              const model = line.slice(slash + 1).trim();
-              if (!provider || !model) throw new Error('备用路由的 provider 和 model 都不能为空');
-              return { provider, model };
-            });
-          }
-          if (payload.providers && typeof payload.providers === 'string') {
-            payload.providers = payload.providers.split(/[,，\s]+/).filter(Boolean);
-          }
-          const result = await getJson('/a6-failover/config', { method: 'POST', body: JSON.stringify(payload) });
+          const result = await getJson('/a6-failover/config', { method: 'POST', body: JSON.stringify(buildPayload()) });
           if (result.ok === false) throw new Error(result.error || '保存失败');
-          setForm((prev) => ({ ...prev, values: result.values || prev.values, secretSet: Boolean(result.values?.accessTokenSet), notice: '已保存并立即生效（不用重启）', error: '' }));
+          setForm((prev) => ({ ...prev, values: result.values || prev.values, secretSet: Boolean(result.values?.accessTokenSet), notice: '已保存并立即生效', error: '' }));
           if (result.status) setStatus({ phase: 'ready', data: result.status, error: '' });
         } catch (error) {
           setForm((prev) => ({ ...prev, error: String(error && error.message ? error.message : error) }));
@@ -818,6 +860,42 @@ window.__ModuleLoader__.load({
           setForm((prev) => ({ ...prev, saving: false }));
         }
       };
+
+      /**
+       * 改完就存：字段 onChange 之后 800ms 无新编辑即自动提交。
+       *
+       * 为什么不是失焦即存：数字框每敲一个字符都算一次「改动」，失焦会漏掉
+       * 「改完直接切走」；而每次按键都存会把半截数字（比如把 0.7 删成空再打 0.5）
+       * 写进配置。800ms 防抖刚好卡在「停手」和「还来得及改」之间。
+       *
+       * 校验失败时**不写盘**，只在界面上标红——自动保存不能把非法值落下去。
+       */
+      const autoSaveTimer = React.useRef(null);
+      const pendingSave = React.useRef(0);
+      React.useEffect(() => {
+        if (!form.autoSave) return undefined;
+        const next = Number(form.autoSave);
+        pendingSave.current = next;
+        if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
+        autoSaveTimer.current = setTimeout(async () => {
+          // 期间又改过就把这次让给更新的那次
+          if (pendingSave.current !== next) return;
+          setForm((prev) => ({ ...prev, saving: true, error: '' }));
+          try {
+            const result = await getJson('/a6-failover/config', { method: 'POST', body: JSON.stringify(buildPayload()) });
+            if (result.ok === false) throw new Error(result.error || '保存失败');
+            setForm((prev) => (pendingSave.current === next
+              ? { ...prev, values: result.values || prev.values, secretSet: Boolean(result.values?.accessTokenSet), notice: '已自动保存', error: '' }
+              : prev));
+            if (result.status) setStatus({ phase: 'ready', data: result.status, error: '' });
+          } catch (error) {
+            setForm((prev) => ({ ...prev, error: String(error && error.message ? error.message : error) }));
+          } finally {
+            setForm((prev) => ({ ...prev, saving: false, autoSave: pendingSave.current === next ? 0 : prev.autoSave }));
+          }
+        }, 800);
+        return () => { if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current); };
+      }, [form.autoSave]);
 
       const resetConfig = async () => {
         setForm((prev) => ({ ...prev, saving: true, error: '', notice: '' }));
@@ -863,19 +941,34 @@ window.__ModuleLoader__.load({
       const plugin = data.plugin || {};
       const limits = data.limits || {};
       const price = data.price || {};
+      // 站点控制台地址：优先用后端给的 /console/dashboard，取不到就退回站点根。
+      const dashboardUrl = String(plugin.dashboardUrl || '').trim()
+        || (plugin.controlBase ? `${String(plugin.controlBase).replace(/\/+$/, '')}/console/dashboard` : '');
       const degraded = (data.routes || []).filter((route) => route.degradedUntil > Date.now());
       const channels = data.channels || [];
       const overridden = (data.overrides && data.overrides.keys) || [];
       const values = form.values || {};
 
       return h('div', { style: S.wrap },
-        // 概览
+        // 概览（页面最上方一行）：标题 + 状态 + 「打开官网」。
+        // 「打开官网」放在这里而不是插件设置卡片里：它是**跳出去**的动作，
+        // 不属于任何一组设置，放在内容区就会跟着配置一起往下滚，越改越找不着。
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           h('span', { style: { fontWeight: 600 } }, 'A6 换商家'),
           h('span', { style: S.hint }, `v${data.version || '?'}`),
           h('span', null, h('span', { style: S.dot(plugin.enabled) }, ''), plugin.enabled ? '已启用' : '已停用'),
           overridden.length ? h('span', { style: S.hint }, `本地覆盖 ${overridden.length} 项`) : null,
           status.error ? h('span', { style: S.err }, status.error) : null,
+          h('span', { style: { flex: 1 } }),
+          dashboardUrl ? h('button', {
+            style: S.btnPrimary,
+            title: `在浏览器打开 ${dashboardUrl}`,
+            onClick: () => {
+              // 桌面端 window.open 可能被拦截：被拦就退化成同标签跳转。
+              const opened = window.open(dashboardUrl, '_blank', 'noopener,noreferrer');
+              if (!opened) window.location.href = dashboardUrl;
+            },
+          }, '打开官网') : null,
           h('button', { style: S.btn, onClick: loadStatus }, '刷新状态')),
 
         h(Strategy, { strategy: data.strategy, version: data.version, enabled: plugin.enabled, reload: loadStatus }),
@@ -885,13 +978,13 @@ window.__ModuleLoader__.load({
         h('div', { style: { border: '1px solid rgba(120,170,255,.35)', borderRadius: 10, padding: '12px 14px' } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 } },
             h('span', { style: { fontWeight: 600 } }, '插件设置'),
-            h('span', { style: S.hint }, '保存后立即生效，不需要重启'),
+            // 改完就存，没有保存按钮：把这条规则直接写在标题旁边。
+            h('span', { style: S.hint }, form.saving ? '保存中…' : '改完自动保存，立即生效'),
             form.notice ? h('span', { style: S.ok }, form.notice) : null,
             form.error ? h('span', { style: S.err }, form.error) : null,
             h('span', { style: { flex: 1 } }),
             h('button', { style: S.btn, disabled: form.saving, onClick: loadConfig }, '重读'),
-            h('button', { style: S.btn, disabled: form.saving, onClick: resetConfig }, '清除本地覆盖'),
-            h('button', { style: S.btnPrimary, disabled: form.saving || !form.values, onClick: save }, form.saving ? '保存中…' : '保存')),
+            h('button', { style: S.btn, disabled: form.saving, onClick: resetConfig }, '清除本地覆盖')),
 
           GROUPS.map((group) => h('details', { key: group.title, open: group.open, style: { marginTop: 8 } },
             h('summary', { style: S.summary }, group.title),
@@ -943,6 +1036,20 @@ window.__ModuleLoader__.load({
                 ['输出/输入', pct(price.outputToInputRatio, 2)],
                 ['权重 成本/可靠性/延迟', `${price.priceWeight ?? '—'} / ${price.reliabilityWeight ?? '—'} / ${price.latencyWeight ?? '—'}`],
                 ['延迟参考 / 淘汰线', `${price.latencyRefMs} ms 记 1 倍惩罚 / >${price.hardP50Ms} ms 淘汰`],
+              ],
+            })),
+          // 官网真实价公式：把每个假设都摊开，让人能自己复核这个数
+          h(Card, { title: '官网真实价公式' },
+            h(KV, {
+              rows: [
+                ['标准用量结构', `命中 ${pct(price.official?.cacheHit, 2)} · 输出比 ${pct(price.official?.outputRatio, 3)}`],
+                ['结构来源', 'DS 官网 2026-11-17 单日明细'],
+                ['校准系数', `${pct(price.official?.discount, 1)}（挂牌价 → 实收）`],
+                ['账单锚点', price.official
+                  ? `¥${price.official.anchor?.cny} / ${(price.official.anchor?.tokens / 1e6).toFixed(2)}M tokens / ${price.official.anchor?.windowDays} 天`
+                  : '—'],
+                ['折算后', `¥${Number(price.official?.anchorCnyPerMInput ?? 0).toFixed(6)} / 百万输入`],
+                ['汇率', `${price.fxSource === 'site-realtime' ? '站点实时' : price.fxSource} · 每分钟随快照更新`],
               ],
             }))),
 
@@ -1097,26 +1204,53 @@ window.__ModuleLoader__.load({
       const cny = Number.isFinite(data.cnyPerMillion) ? data.cnyPerMillion : null;
       const official = Number.isFinite(data.officialCnyPerMillion) ? data.officialCnyPerMillion : null;
       const ratio = Number.isFinite(data.ratio) ? data.ratio : null;
+      const session = data.session && Number.isFinite(data.session.cny) ? data.session : null;
       // 一个数都没有就别占地方。
-      if (cny == null && ratio == null) return h('span', { ref: holder, style: { display: 'none' } });
+      if (cny == null && ratio == null && !session) return h('span', { ref: holder, style: { display: 'none' } });
 
       const cheap = ratio != null && ratio < 1;
       const tone = ratio == null ? 'rgba(128,128,128,.9)' : cheap ? '#2fbf71' : '#e0763c';
+      const money = (value) => (value < 0.01 ? value.toFixed(4) : value.toFixed(3));
+      // 实付金额通常很小，用小额格式：>1 元看两位，>0.01 看三位，再小看四位。
+      const spent = (value) => (value >= 1 ? value.toFixed(2) : value >= 0.01 ? value.toFixed(3) : value.toFixed(4));
       const parts = [];
-      if (cny != null) parts.push(`¥${cny < 0.01 ? cny.toFixed(4) : cny.toFixed(3)}/M`);
-      if (ratio != null) parts.push(`官网 ${(ratio * 100).toFixed(0)}%`);
+      if (cny != null) parts.push(`¥${money(cny)}/M`);
+      if (ratio != null) parts.push(`官网${(ratio * 100).toFixed(ratio < 0.1 ? 1 : 0)}%`);
+      if (session && session.cny > 0) parts.push(`本会话 ¥${spent(session.cny)}`);
       const label = parts.join(' · ');
+
+      const measured = data.priceSource === 'log';
       const title = [
         data.channelId ? `下一轮将打 #${data.channelId}` : '当前商家未确认',
         data.supplierName || data.channelName || '',
         // 换商对「下一轮」生效：正在跑的这一轮仍在旧商家上，别让胶囊把这句吞掉。
         data.inFlight > 0 ? '本轮请求已在旧商家上执行，胶囊显示的是下一轮将使用的商家' : '',
-        cny != null ? `预估 ${cny.toFixed(4)} 元/百万输入 token` : '',
-        official != null ? `官网同用量 ${official.toFixed(4)} 元/百万` : '',
-        ratio != null ? `是官网的 ${(ratio * 100).toFixed(1)}%` : '',
+        '',
+        measured
+          ? `单价来源：站点调用日志实测（最近 ${data.measuredSamples} 条中位数）`
+          : '单价来源：候选表报价（站点日志样本不足，仅供参考）',
+        // cny 现在是「按真实用量配比压成的综合价」，不是纯输入价——别标错
+        cny != null ? `综合 ¥${money(cny)} / 百万输入 tok（命中 ${Math.round((data.cacheHitRate ?? 0) * 100) || 99}% 缓存后）` : '',
+        Number.isFinite(data.inputCnyPerMillion) ? `  其中纯输入 ¥${money(data.inputCnyPerMillion)}` : '',
+        Number.isFinite(data.outputCnyPerMillion) ? `  输出 ¥${money(data.outputCnyPerMillion)}` : '',
+        Number.isFinite(data.cacheReadCnyPerMillion) ? `  缓存读 ¥${money(data.cacheReadCnyPerMillion)}` : '',
+        official != null ? `官网真实价 ¥${money(official)} / 百万输入 tok（已按 DS 账单校准）` : '',
+        ratio != null ? `合计是官网的 ${(ratio * 100).toFixed(2)}%` : '',
         Number.isFinite(data.cacheRate) ? `缓存命中 ${(data.cacheRate * 100).toFixed(1)}%` : '',
+        Number.isFinite(data.flooredShare) && data.flooredShare > 0
+          ? `其中 ${(data.flooredShare * 100).toFixed(0)}% 的请求触发了最低消费，实付高于按量计费`
+          : '',
+        session ? '' : '',
+        session
+          ? `本会话（含缓存命中的真实扣费）：¥${spent(session.cny)} · ${session.requests} 次请求`
+          : '本会话花费：还没有新的调用记录',
+        session ? `本次会话 token：输入 ${session.promptTokens.toLocaleString()}（缓存 ${session.cacheTokens.toLocaleString()}）· 输出 ${session.outputTokens.toLocaleString()}` : '',
+        session && session.cny > 0 && session.promptTokens > 0
+          ? `折合混合单价 ¥${(session.cny / ((session.promptTokens + session.outputTokens) / 1e6)).toFixed(3)} / 百万 tok`
+          : '',
+        data.exchangeRate ? `站点汇率 ${data.exchangeRate} 元/USD（1 USD = 500000 quota）` : '',
         data.preview ? '（未实测，按候选第一名估算）' : '',
-      ].filter(Boolean).join('\n');
+      ].filter((line) => line !== '').join('\n');
 
       return h('span', {
         ref: holder,
@@ -1131,6 +1265,43 @@ window.__ModuleLoader__.load({
       }, label);
     }
 
+    // ---- 设置栏品牌图标 ----
+    /**
+     * 站点品牌图，**内嵌成 data URI**，不是远端 URL。
+     *
+     * 照 dsh-connect-workbuddy 的做法：它的 `WORKBUDDY_PLUGIN_ICON` 就是一个
+     * data URI 常量。内嵌的理由有三条，都是实际踩过的：
+     *   1) 设置面板打开很快，远端图要等网络，会先闪一下空白；
+     *   2) A6 的域名解析到私有地址段（172.80.127.x），不走代理时根本连不上，
+     *      图标就会一直加载失败；
+     *   3) 离线/代理切换时图标不该跟着坏。
+     * 源图取站点自己的 /ui/new/brand/a6-icon-dark.png（128×128），缩到 32×32
+     * 再编码，只有 4KB —— 换成远端要多一次请求还更不可靠。
+     */
+    const A6_ICON = 'data:image/png;base64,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';
+
+    function BrandIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16;
+      return h('img', {
+        src: A6_ICON,
+        alt: '',
+        width: size,
+        height: size,
+        draggable: false,
+        'aria-hidden': 'true',
+        style: {
+          width: size,
+          height: size,
+          borderRadius: '50%',
+          objectFit: 'contain',
+          display: 'block',
+          flexShrink: 0,
+          // 未选中时压暗一点，和宿主其它图标同样的视觉差。
+          opacity: props?.active === false ? 0.75 : 1,
+        },
+      });
+    }
+
     function apply(ctx) {
       // 语言包：设置栏标题走 locale，和 dsh-computer-use-win 同一套写法
       const dictionaries = { zh: { nav: 'A6 换商家' }, en: { nav: 'A6 failover' } };
@@ -1139,13 +1310,67 @@ window.__ModuleLoader__.load({
       }
       const t = ctx.locale && typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : () => 'A6 换商家';
 
-      ctx.slots.inject('settings.section', () => ctx.slots.register({
-        name: 'settings.section',
-        id: 'a6-failover',
-        order: 17,
-        label: () => t('nav'),
-        locale: NS,
-      }, Panel));
+      /**
+       * 设置页的 id，**同时也是图标的地址**。
+       *
+       * 宿主渲染导航时用 `{ only: row.id }` 去匹配图标注册，所以两边必须用同一个
+       * 字符串。写成常量而不是两处字面量，是为了让这件事在代码里就是结构性的：
+       * 想改 id 只有一处可改，不可能出现"改了一边忘了另一边"导致图标静默消失。
+       */
+      const SECTION_ID = 'a6-failover';
+
+      /**
+       * 注册设置页，**并在同一个 inject 回调里挂上品牌图标**。
+       *
+       * 这是照 dsh-connect-workbuddy 的做法抄下来的，两个细节一错就不显示：
+       *
+       *   1) **id 必须完全相同**。宿主渲染导航时调的是
+       *        renderSlot('settings.section.icon', {size, active}, {only: row.id})
+       *      `only` 匹配的是「注册 settings.section 时用的 id」。图标注册如果换了
+       *      另一个 id（哪怕只是加个 -icon 后缀），就永远匹配不上，宿主静默回落到
+       *      内置齿轮——不报错、不提示，只是图标没变。上一版就是这么失效的。
+       *
+       *   2) **必须在 section 的 inject 回调内部注册**。图标的格子只有在页面
+       *      id 存在时才有意义；写在回调外面，section 还没注册时图标先注册，
+       *      宿主找不到对应的 row，同样不会渲染。嵌套注册让两者的生命周期绑在一起，
+       *      Cordis 销毁这个 fiber 时两个一起撤。
+       *
+       * 不要加 `only` 字段：`only` 是**渲染时**宿主传的调用参数，不是注册时的声明。
+       */
+      try {
+        ctx.slots.inject('settings.section', () => {
+          const disposers = [];
+          disposers.push(ctx.slots.register({
+            name: 'settings.section',
+            id: SECTION_ID,
+            order: 17,
+            label: () => t('nav'),
+            locale: NS,
+          }, Panel));
+          try {
+            const iconInject = ctx.slots.inject('settings.section.icon', () => {
+              const disposeIcon = ctx.slots.register({
+                name: 'settings.section.icon',
+                id: SECTION_ID,   // ← 与上面完全一致，这是唯一能命中的写法
+                locale: NS,
+              }, BrandIcon);
+              disposers.push(disposeIcon);
+              return disposeIcon;
+            });
+            if (typeof iconInject === 'function') disposers.push(iconInject);
+          } catch (error) {
+            // 图标挂不上不影响设置页本身，宿主会用自己的齿轮图标。
+            console.error('[a6-failover] 设置栏图标注册失败（页面不受影响）：', error);
+          }
+          return () => {
+            for (const dispose of disposers) {
+              try { dispose(); } catch { /* 单个清理失败不该拖累其它 */ }
+            }
+          };
+        });
+      } catch (error) {
+        console.error('[a6-failover] 设置页注册失败：', error);
+      }
 
       // 输入框价格胶囊：list 槽，加性，不会顶掉别人的贡献。
       try {

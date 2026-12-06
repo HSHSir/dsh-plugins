@@ -17,6 +17,7 @@
  */
 
 import { normalizeWorkload, priceModel, actualCostRatio, quotedCacheReadRatio } from './pricing.js';
+import { OFFICIAL_DISCOUNT, officialRealPrice, fxFreshness } from './official.js';
 
 const COST_LOG_SCALE = 0.002;
 const CACHE_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -343,6 +344,106 @@ function cacheFields(benefit) {
 }
 
 /**
+ * 展示用：给一条**从缓存里读出来的**候选补上「官网真实价」。
+ *
+ * 缓存里只存原始单价与汇率，价格每次现算。这样：
+ *   · 改公式立刻生效，不用清 state.json 或等缓存过期；
+ *   · 汇率变动自动反映（缓存里存的是当时那份快照的汇率，配合 fxFreshness 可以标出过期）；
+ *   · 界面上不会再出现「代码已更新、数字还停在旧公式」的情况。
+ *
+ * 兼容旧缓存：没有原始单价的，退回缓存里的 officialCnyPerMillion（并标明来源）。
+ */
+export function withCalibratedPrice(candidate, fallbackFx = null) {
+  if (!candidate || typeof candidate !== 'object') return candidate;
+  const officialRaw = {
+    inputMicros: candidate.officialInputMicros,
+    cacheReadMicros: candidate.officialCacheReadMicros,
+    outputMicros: candidate.officialOutputMicros,
+  };
+  if (!Number.isFinite(officialRaw.inputMicros)) {
+    // 旧缓存：单价没存，只能用当时算好的值，并把来源标成 legacy 供界面提示
+    return {
+      ...candidate,
+      officialPriceSource: Number.isFinite(candidate.officialCnyPerMillion) ? 'legacy' : 'unavailable',
+      officialDiscount: null,
+    };
+  }
+  const merchantRaw = {
+    inputMicros: candidate.inputMicros,
+    cacheReadMicros: candidate.cacheReadMicros,
+    outputMicros: candidate.outputMicros,
+  };
+  /**
+   * 汇率兜底链：候选自带的 → 调用方给的当前汇率 → official.js 的参考值。
+   *
+   * 为什么需要 `fallbackFx`：`currencyFx` 是 0.11.1 才加进候选的，
+   * 之前缓存的候选一律没有这个字段。少了它就只能退到参考汇率，
+   * 而这个模型的真实汇率可能是另一天的值——价格会悄悄偏掉。
+   * 调用方（strategyStatus / pricePayload）手上有当前汇率，传进来即可对齐。
+   */
+  const fx = fxOf(candidate) ?? (Number(fallbackFx) > 0 ? Number(fallbackFx) : null);
+  const calibrated = applyCalibratedPrices(officialRaw, merchantRaw, fx);
+  // 同时给一份「不乘校准系数」的挂牌价直算：排查时能一眼看出校准前后的差距。
+  // 注意键名：officialRealPrice 收的是 { input, cacheRead, output }，不是 { inputMicros, ... }。
+  const listed = officialRealPrice(
+    {
+      input: officialRaw.inputMicros,
+      cacheRead: officialRaw.cacheReadMicros,
+      output: officialRaw.outputMicros,
+    },
+    fx,
+    1,
+  );
+  return {
+    ...candidate,
+    ...calibrated,
+    // 实际用的汇率也回传：界面能显示「按 X.XXXX 算的」
+    effectiveFx: fx,
+    officialListedCnyPerMillion: listed.ok ? listed.cnyPerMInput : null,
+  };
+}
+
+/**
+ * 把「官网挂牌价直算」换成「官网真实价」（校准后）。
+ *
+ * 为什么收成一个函数：这个字段在**三处**被写回（初次分类、实测重判、老快照补齐）。
+ * 只要有一处漏了校准，界面就退回旧口径——上一版正是这样：初次分类校准了，
+ * 但 `recheckEffectiveRatio()` 又拿旧值覆盖回去，重启后看到的还是 ¥0.378。
+ *
+ * 同时算商家侧校准价，保证两边同口径，百分比才有意义。
+ */
+function applyCalibratedPrices(officialRaw, merchantRaw, fx) {
+  const officialReal = officialRealPrice(
+    {
+      input: officialRaw?.inputMicros,
+      cacheRead: officialRaw?.cacheReadMicros,
+      output: officialRaw?.outputMicros,
+    },
+    fx,
+  );
+  const merchantReal = officialRealPrice(
+    {
+      input: merchantRaw?.inputMicros,
+      cacheRead: merchantRaw?.cacheReadMicros,
+      output: merchantRaw?.outputMicros,
+    },
+    fx,
+  );
+  return {
+    officialCnyPerMillion: officialReal.ok ? officialReal.cnyPerMInput : null,
+    merchantRealCnyPerMillion: merchantReal.ok ? merchantReal.cnyPerMInput : null,
+    officialPriceSource: officialReal.ok ? 'calibrated' : 'unavailable',
+    officialDiscount: officialReal.ok ? OFFICIAL_DISCOUNT : null,
+  };
+}
+
+/** 候选里存的汇率；老快照没有这个字段就返回 null（调用方决定是否退让）。 */
+function fxOf(candidate) {
+  const value = Number(candidate?.currencyFx);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
  * 用**当前**实测命中率重判真实成本门槛。
  *
  * 缓存表是 refresh 那一刻的快照：当时没实测的商家按默认命中率假设过关，后来攒了实测、
@@ -380,9 +481,11 @@ function recheckEffectiveRatio(candidate, cfg, measured) {
   if (!priced.ok) return null; // 重算失败也无法证明它够便宜，剔除
   const limit = effectiveLimit(cfg);
   if (priced.ratio > limit) return null; // 真实成本超门槛 → 剔除
-  // 更新 effRatio/成本展示，让打分也用最新实测
+  // 更新 effRatio/成本展示，让打分也用最新实测。
+  // 官网价必须走同一条校准，否则这里会把初次分类的校准值覆盖回挂牌价。
+  const calibrated = applyCalibratedPrices(officialRaw, merchantRaw, fxOf(candidate));
   return { ...candidate, effRatio: priced.ratio, cnyPerMillion: priced.cnyPerMillion,
-    officialCnyPerMillion: priced.officialCnyPerMillion,
+    ...calibrated,
     merchantCacheHitRate: priced.merchantCacheHitRate, merchantCacheHitMeasured: true,
     priceCategories: priced.categories, cacheReadRatio: priced.cacheReadRatio };
 }
@@ -408,13 +511,14 @@ export function refreshCandidateCache(candidate, cfg, measured, now = Date.now()
   };
   // 老快照没存官方折算价：按快照价格补一次，只为设置页能并排对比「这家的价 vs 官网价」。
   // 只补展示字段，判门槛用的 effRatio 不动。
+  // 注意走校准函数：这里是第二条会把旧挂牌价写回来的路径。
   if (!Number.isFinite(candidate.officialCnyPerMillion) && Number.isFinite(officialRaw.inputMicros)) {
     const priced = priceModel(merchantRaw, officialRaw, normalizeWorkload(cfg),
       { merchantCacheHitRate: Number.isFinite(candidate.merchantCacheHitRate) ? candidate.merchantCacheHitRate : undefined });
     if (priced.ok) {
       candidate = {
         ...candidate,
-        officialCnyPerMillion: priced.officialCnyPerMillion,
+        ...applyCalibratedPrices(officialRaw, merchantRaw, fxOf(candidate)),
         cnyPerMillion: Number.isFinite(candidate.cnyPerMillion) ? candidate.cnyPerMillion : priced.cnyPerMillion,
       };
     }
@@ -543,6 +647,28 @@ export function classifyListing(item, channel, cfg, options = {}) {
 
   const priced = priceModel(item, official, listingWorkload, { merchantCacheHitRate: merchantCache.hit });
   if (!priced.ok) return { ok: false, reason: priced.code, priced };
+
+  /**
+   * 官网真实价：把站点的挂牌 `official_price` 按「DS 官网真实账单」校准成
+   * 「你实际会被官网收多少」。见 lib/official.js 文件头（含锚点与验算）。
+   *
+   * 只影响**展示**，不影响红线判定：判定用的是 ratio = 商家blend/官方blend，
+   * 校准系数在分子分母同时出现会约掉，改不动谁合格。这点很重要——
+   * 换成校准价后，绝不会因为数字变了就把原本合格的商家踢掉。
+   */
+  const calibrated = applyCalibratedPrices(
+    {
+      inputMicros: numericField(official.input_price_micros),
+      cacheReadMicros: numericField(official.cache_read_price_micros),
+      outputMicros: numericField(official.output_price_micros),
+    },
+    {
+      inputMicros: numericField(item.input_price_micros),
+      cacheReadMicros: numericField(item.cache_read_price_micros),
+      outputMicros: numericField(item.output_price_micros),
+    },
+    Number.isFinite(siteFx) && siteFx > 0 ? siteFx : null,
+  );
   // **实测真实成本红线**：这家要是有够多真实样本，就不再靠假设命中率估算——
   // 直接拿「我们真打出去的 token 分布」乘两侧报价比一次。比官网贵就当场剔除，
   // 这是「只用比官网便宜的商家」最硬的保证：估算是可能错的，账单不会。
@@ -615,6 +741,14 @@ export function classifyListing(item, channel, cfg, options = {}) {
       cacheWriteMicros: numericField(item.cache_write_price_micros),
       officialCacheWriteMicros: numericField(official.cache_write_price_micros),
       pricingCurrency: String(item.pricing_currency || 'USD').toUpperCase(),
+      /**
+       * 分类时用的汇率，存下来给后续重算用。
+       *
+       * 必须有这个字段：`refreshCandidateCache()` 会在每次取候选时按最新实测重判，
+       * 它拿不到 listing 原始对象，只能靠候选自己带上汇率。少了它，重算只能退回
+       * 配置里的旧默认值（7.2），官网价就会在刷新后被悄悄改回旧口径。
+       */
+      currencyFx: Number.isFinite(siteFx) && siteFx > 0 ? siteFx : null,
       // ratio = 只看 input 的标价倍率；effRatio = 实际用量折算后的倍率（判定与打分都用它）
       ratio: priced.categories.input,
       effRatio: priced.ratio,
@@ -625,7 +759,10 @@ export function classifyListing(item, channel, cfg, options = {}) {
       actualOfficialMicros: actual ? actual.officialMicros : null,
       maxCategoryRatio: priced.maxCategoryRatio,
       cnyPerMillion: priced.cnyPerMillion,
-      officialCnyPerMillion: priced.officialCnyPerMillion,
+      // 「官网真实价」：用 DS 真实账单校准过，不是挂牌价直算（见 applyCalibratedPrices）
+      ...calibrated,
+      // 「挂牌价直算」保留一份：排查时能看出校准前后的差距
+      officialListedCnyPerMillion: priced.officialCnyPerMillion,
       merchantCacheHitRate: priced.merchantCacheHitRate,
       officialCacheHitRate: priced.officialCacheHitRate,
       merchantCacheHitMeasured: priced.merchantCacheHitMeasured,
@@ -661,6 +798,41 @@ export function classifyListing(item, channel, cfg, options = {}) {
  * @param {object} [options.workload] 用量配比（默认取 cfg 里的同名四项）
  * @returns {{ candidates: Array, total: number, rejected: Record<string, number> }}
  */
+/**
+ * 从一批 listing 里取出汇率与它的新鲜度。
+ *
+ * 汇率在同一次响应里对所有 listing 一致（站点标注为「快照支付汇率 CNY/USD」），
+ * 所以取第一条有值的即可；但**必须**把 snapshot 时间和 stale 标记带出来，
+ * 否则界面上那个价格看起来像实时价，实际可能是几分钟前的汇率算的。
+ */
+function fxInfoOf(pairs, snapshotAt, stale, now = Date.now()) {
+  let rate = null;
+  let domestic = null;
+  for (const [item, channel] of pairs) {
+    const value = numericField(item?.realtime_ratio_exchange_rate ?? channel?.realtime_ratio_exchange_rate);
+    if (Number.isFinite(value) && value > 0) {
+      rate = value;
+      const flag = item?.realtime_ratio_domestic ?? channel?.realtime_ratio_domestic;
+      domestic = typeof flag === 'boolean' ? flag : null;
+      break;
+    }
+  }
+  if (rate == null) {
+    return { rate: null, domestic: null, source: 'listing', snapshotAt, ageMs: null, stale: true, staleReason: 'no-rate' };
+  }
+  const freshness = fxFreshness({ snapshotAt, stale }, now);
+  return {
+    rate,
+    domestic,
+    source: 'listing',
+    // 站点快照时间：前端据此显示「N 秒前的汇率」
+    snapshotAt,
+    ageMs: freshness.ageMs,
+    stale: !freshness.fresh,
+    staleReason: freshness.reason,
+  };
+}
+
 export function parseCandidates(payload, modelName, cfg, options = {}) {
   const workload = options.workload || normalizeWorkload(cfg);
   const listingOptions = { ...options, workload, now: options.now ?? Date.now() };
@@ -705,7 +877,18 @@ export function parseCandidates(payload, modelName, cfg, options = {}) {
     seen.add(verdict.candidate.channelId);
     candidates.push(verdict.candidate);
   }
-  return { candidates, total, rejected };
+
+  /**
+   * 汇率新鲜度随结果一起回传。
+   *
+   * 汇率是乘数：它滞后多少，价格就差多少。站点的 marketplace 快照每分钟推进
+   * 一次（`snapshot_generated_at` 前移、`stale` 清除），所以界面能据此告诉
+   * 用户「这个数字是几分钟前的汇率算的」。没有这个信息，用户没法判断
+   * 某个显示价什么时候该重新看。
+   */
+  const snapshotAt = Number(data.snapshot_generated_at) > 0 ? Number(data.snapshot_generated_at) : null;
+  const fx = fxInfoOf(pairs, snapshotAt, data.stale, listingOptions.now);
+  return { candidates, total, rejected, fx };
 }
 
 /**
@@ -791,7 +974,17 @@ export function pickNext(candidates, { excludeChannels = new Set() } = {}) {
   return null;
 }
 
-/** 只要挑的那几家，别把几 MB 的候选表塞进状态文件。 */
+/**
+ * 只挑前几家落盘，别把几 MB 的候选表塞进状态文件。
+ *
+ * **这里刻意不存任何「折算好的价格」**（officialCnyPerMillion / merchantReal…）：
+ * 那些是「单价 × 公式参数 × 汇率」算出来的派生物，公式或汇率一变，存下来的值就过期了。
+ * 上一版正是踩了这个坑——state.json 里留着旧公式算的 ¥0.378，重启后界面照样显示它，
+ * 因为 `previewCandidateOf()` 直接读缓存、不会重算。
+ *
+ * 改成只存**原始单价（micros）+ 汇率**这些事实，展示时用当前公式现算。
+ * 这样改公式、汇率变动都会立刻反映到界面，不需要用户清缓存或改文件。
+ */
 export function trimCandidates(ranked, limit = 24) {
   return ranked.slice(0, limit).map((candidate) => ({
     channelId: candidate.channelId,
@@ -802,8 +995,19 @@ export function trimCandidates(ranked, limit = 24) {
     effRatio: Number((candidate.effRatio ?? candidate.ratio ?? 0).toFixed(4)),
     actualRatio: Number.isFinite(candidate.actualRatio) ? Number(candidate.actualRatio.toFixed(4)) : null,
     actualSamples: Math.round(Number(candidate.actualSamples || 0)),
+    // 商家「成本/百万」也是派生物，但它是商家侧、与官网公式无关，保留（同样存原始单价更稳）
     cnyPerMillion: Number((candidate.cnyPerMillion ?? 0).toFixed(3)),
-    officialCnyPerMillion: Number.isFinite(candidate.officialCnyPerMillion) ? Number(candidate.officialCnyPerMillion.toFixed(3)) : null,
+    // 原始单价：展示时据此现算，永远跟当前公式一致
+    inputMicros: candidate.inputMicros ?? null,
+    outputMicros: candidate.outputMicros ?? null,
+    cacheReadMicros: candidate.cacheReadMicros ?? null,
+    cacheWriteMicros: candidate.cacheWriteMicros ?? null,
+    officialInputMicros: candidate.officialInputMicros ?? null,
+    officialOutputMicros: candidate.officialOutputMicros ?? null,
+    officialCacheReadMicros: candidate.officialCacheReadMicros ?? null,
+    officialCacheWriteMicros: candidate.officialCacheWriteMicros ?? null,
+    pricingCurrency: candidate.pricingCurrency || 'USD',
+    currencyFx: Number.isFinite(candidate.currencyFx) ? candidate.currencyFx : null,
     p50Ms: candidate.p50Ms,
     siteLatencyMs: candidate.siteLatencyMs ?? null,
     siteLatencyOrigin: candidate.siteLatencyOrigin || 'none',

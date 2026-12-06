@@ -1,3 +1,53 @@
+## 0.11.3 卡片与胶囊仍不一致：卡片用错了分子
+
+- **根因**：卡片「成本/百万」用旧字段 `cnyPerMillion`（汇率 7.2），官网价用校准公式（汇率 6.6706）——同一张卡里两个单位相除，实测差 13.1 倍。
+- **修法**：卡片改用 `merchantRealCnyPerMillion`；`withCalibratedPrice` 加 `fallbackFx` 让老缓存也能取到当前汇率；悬停显示 `effectiveFx`。
+- **卡片 vs 胶囊的差异**：有切换记录时两边显示同一家；重启后卡片显示「第一候选」并标 `· 参考`，这是设计如此。
+
+## 0.11.2 设置页与胶囊口径统一
+
+- **三处差异**：汇率（7.3 充值口径 vs 6.6706 计价口径）、口径（纯输入价 vs 混合价，差 26.8 倍）、校准（漏乘 0.598）。
+- **修法**：`ledger` 优先用日志快照汇率；新增 `blendPerMillion()` 统一混合价；`pricePayload` 补校准系数。
+- **结果**：同一日志两处算出完全相同的数，相对差 **0.000%**。
+
+## 0.11.1 修复：重启后仍显示旧官网价
+
+- **根因**：`state.json` 缓存里存着旧公式算好的 `officialCnyPerMillion`，展示时直接读缓存不重算——代码换了也没用。
+- **修法**：缓存只存事实（原始单价 micros + 汇率），价格用 `withCalibratedPrice()` 现算；加载旧 state 时自动抹掉派生字段。
+- **三处写回点收拢**：`recheckEffectiveRatio` / `refreshCandidateCache` / 初次分类统一走 `applyCalibratedPrices()`，只有一个出口。
+- **效果**：改公式或汇率变动，界面立刻变，不用清缓存。
+
+## 0.11.0 官网真实价：以 DS 账单为锚点的标准公式
+
+- **旧口径是错的**：挂牌价按「95% 命中 / 3% 输出 / 汇率 7.2」折算，比官网实收高估 66%~7.7 倍。
+- **新公式**（`lib/official.js`）：用量结构改用 2026-11-17 真实明细（命中 **99.17%**、输出比 **0.321%**），官方三档价从站点 `official_price` 取，乘**站点实时汇率**，再乘校准系数 **59.84%**。
+- **闭环验证**：反代 flash 的 324,561,581 tokens 得 ¥15.89，与你账单 ¥15.99 差 0.6%。
+- **汇率实时**：站点每分钟推进一次快照，取 `realtime_ratio_exchange_rate`，界面显示来源与新鲜度。
+- **红线不受影响**：校准系数在 ratio 分子分母约掉，换口径不会误杀合格商家。
+- 界面新增「官网真实价公式」卡片，把结构来源/系数/锚点/汇率全部摊开。
+
+## 0.10.2 图标真正生效 / 打开官网移顶部
+
+- **图标修好了**：上一版用了 `a6-failover-icon` 作 id，还写在 section 回调外面——宿主静默回落齿轮。现在照 WorkBuddy：`SECTION_ID` 一个常量两处共用，图标注册嵌套在 section 的 inject 回调内，且不写 `only`（那是渲染参数不是注册字段）。
+- **图标内嵌 data URI**：源图缩到 32×32 只有 2.9KB。A6 域名在私有网段，远端图标不走代理根本加载不出来。
+- **打开官网移到最上方概览行**（标题/版本/启用状态那一行右侧）。它是跳出动作，不该跟着配置往下滚。
+
+## 0.10.1 设置页：品牌图标 / 打开官网 / 自动保存
+
+- **图标**：注册 `settings.section.icon` 并用 `only: 'a6-failover'` 只认领自己那一格，图源是站点自己的 `a6-icon-dark.png`（dark 失败换 light，都失败画矢量兜底）。不改 DOM，不影响其它设置项。
+- **打开官网**：一键开 `https://<站点>/console/dashboard`（实测 200）。
+- **去掉保存按钮**：改完 800ms 自动保存；校验失败不写盘，只在界面标红。后端 `saveOverrides` 本就是增量合并，只提交变化字段不会丢值。
+
+## 0.10.0 胶囊改用站点真实账单
+
+- **单价来自实测**：读 `/api/log/self` 的真实调用记录，用 `marketplace_price_input_micros` 折算，取最近 8 条中位数。
+- **金额来自实扣**：用 `quota`（站点已扣的钱），不用「单价 × token」——67/398 条请求触发地板价，估算必然偏低。
+- **换算经实测验证**：1 USD = 500000 quota，398 条日志去地板后「实际/理论 = 1.000」；汇率取站点自报 7.3。
+- **官网价同源**：用 listing 自带的 `official_price`，与实测单价同一口径相除。
+- **新增本会话花费**：启动时记日志 id 基线，只累计之后的记录。胶囊变成
+  `¥0.107/M · 官网9.8% · 本会话 ¥0.0432`。
+- 实测：同样这批 token 走官网 ¥45.81，站点实扣 ¥1.65，省 96.4%。
+
 ## 0.9.1 重启即回到平台默认
 
 - 撤销 0.9.0 的策略持久化：策略只存在内存里，**重启 DSH 后一定回到平台默认策略**，启动时清掉上一轮遗留的固定商家。
@@ -78,17 +128,27 @@
 
 > 完整技术细节见 [CHANGELOG.md](./CHANGELOG.md) 与 `docs/channels-table*.md`。
 
-# A6 换商家 · dsh-a6-failover 0.9.1
+# A6 换商家 · dsh-a6-failover 0.11.3
 
 插件监测 DSH 中受管的 A6API 请求，默认匹配名称以 `a6api` 开头的 provider。启动时采用平台默认路由，沿用你在平台设置的选路偏好。健康请求直接发送给平台。
 
 ## 安装与接入
 
-1. 准备已启动过的 DSH profile，使用 Node.js 18.17 或以上版本。在本版源码或发布包的根目录运行 `node scripts/install.mjs --profile desktop`。CLI Web 用户将 `desktop` 换为 `web`。自定义 DSH 数据目录时，先设置 `DSH_HOME`。
+**从 Release 安装（推荐，市场「发现」页展示的就是这条）**
+
+```bash
+dsh plugin --profile web add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.3/dsh-a6-failover-0.11.3.tgz
+```
+
+把 `web` 换成你正在用的 profile（`desktop` / `headless`）。装完完全退出 DSH（含托盘进程）再重新打开。
+
+**从源码安装**
+
+1. 准备已启动过的 DSH profile，使用 Node.js 18.17 或以上版本。在 `dsh-a6-failover/` 目录运行 `node scripts/install.mjs --profile desktop`。CLI Web 用户将 `desktop` 换为 `web`。自定义 DSH 数据目录时，先设置 `DSH_HOME`。
 2. 完全退出 DSH（包括托盘进程），再重新打开。在 DSH 中配置 A6API provider、模型和模型 API 密钥。
 3. 打开设置中的「A6 换商家」，核对版本、启用状态、provider 匹配规则和控制面站点，填写该站点的系统访问令牌和用户 ID 后保存。默认控制面为 `https://a6api.vip`。模型 API 密钥用于模型调用，系统访问令牌用于查询与切换商家。
 
-设置页覆盖值保存在 DSH 数据目录的 `a6-failover/config.json`。点击「清除本地覆盖」可恢复 profile 配置。使用脚本安装后，可从解压目录运行 `node scripts/install.mjs --profile desktop --uninstall` 卸载。市场用户可通过 [市场索引](./market/index.json) 核对已发布的版本，再在「插件 → 发现」中安装对应版本。
+设置页覆盖值保存在 DSH 数据目录的 `a6-failover/config.json`。点击「清除本地覆盖」可恢复 profile 配置。使用脚本安装后，可从解压目录运行 `node scripts/install.mjs --profile desktop --uninstall` 卸载。
 
 ## 路由策略
 

@@ -7,6 +7,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { structureSummary } from './official.js';
 
 /** 读 JSONL 的最后 n 行（文件很大时不要整份读进来）。 */
 export function tailLines(file, n = 12, maxBytes = 512 * 1024) {
@@ -81,6 +82,9 @@ export function buildStatus({ cfg, store, switcher, version = '', now = Date.now
       providerPattern: cfg.providerPattern,
       providers: cfg.providers,
       controlBase: cfg.defaultControlBase,
+      // 一键去站点控制台用。控制台路由是 new-api 的标准路径；
+      // 站点若改过前缀，前端会退化到 controlBase 本身。
+      dashboardUrl: cfg.defaultControlBase ? `${String(cfg.defaultControlBase).replace(/\/+$/, '')}/console/dashboard` : '',
       credentialSources: cfg.credentialSources,
       fallbackRoutes: cfg.fallbackRoutes,
       verbose: cfg.verbose,
@@ -108,6 +112,9 @@ export function buildStatus({ cfg, store, switcher, version = '', now = Date.now
       outputToInputRatio: cfg.outputToInputRatio,
       cacheWriteShare: cfg.cacheWriteShare,
       fxSource: 'site-realtime',
+      // 「官网对比」用的标准公式与它的锚点：界面上要能一眼看到这些是算出来的、
+      // 基于哪份真实账单，而不是又一个拍脑袋的常数。
+      official: structureSummary(),
       maxPriceRatio: cfg.maxPriceRatio,
       latencyRefMs: cfg.latencyRefMs,
       priceWeight: cfg.priceWeight,

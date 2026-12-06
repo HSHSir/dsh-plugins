@@ -11,7 +11,7 @@ import {
 } from './a6.js';
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import { belowContextFloor, cacheRatesFromSubscriptions, rankFastestHalf, refreshCandidateCache } from './selector.js';
+import { belowContextFloor, cacheRatesFromSubscriptions, rankFastestHalf, refreshCandidateCache, withCalibratedPrice } from './selector.js';
 import { guessControlBase, isManagedProvider } from './config.js';
 
 function normBase(url) {
@@ -753,6 +753,33 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
   }
 
   /** 没换过商家的路由：从候选表拿当前第一名当「参考价」，只用于展示。 */
+  /**
+   * 取某个模型「候选表第一名」当参考价。
+   *
+   * 候选是从 `state.json` 的缓存里读出来的，缓存只存原始单价与汇率，
+   * **不存折算好的官网价**——所以这里必须用当前公式现算一次。
+   * 否则代码更新了、界面还显示旧公式算出来的数字（上一版就是这样：
+   * 重启后仍是 ¥0.378，因为缓存里就存着那个值）。
+   */
+  /**
+   * 从整份缓存里找一个可用的汇率当兜底。
+   *
+   * 站点对同一次响应里所有 listing 用同一个汇率，所以「随便哪家的汇率」都是当前汇率。
+   * `currencyFx` 是 0.11.1 才加的字段，早期缓存没有——那些老候选就靠这里捞到的值，
+   * 再也不至于退回一个几周前的参考汇率把价格算歪。
+   */
+  function anyFxOf(snap) {
+    try {
+      for (const row of Object.values(snap?.channels || {})) {
+        for (const candidate of row?.candidates || []) {
+          const value = Number(candidate?.currencyFx);
+          if (Number.isFinite(value) && value > 0) return value;
+        }
+      }
+    } catch { /* 忽略 */ }
+    return null;
+  }
+
   function previewCandidateOf(snap, model) {
     let best = null;
     let bestAt = -1;
@@ -765,7 +792,7 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
         best = row.candidates[0];
       }
     } catch { /* 忽略 */ }
-    return best;
+    return best ? withCalibratedPrice(best, anyFxOf(snap)) : null;
   }
 
   function strategyStatus() {
@@ -788,8 +815,40 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       const rate = Number.isFinite(cache?.rate) ? cache.rate : row?.cacheRate24h;
       // 还没为这个模型换过商家：用候选表第一名补一份「参考价」，让卡片不至于是空的。
       const preview = row ? null : previewCandidateOf(snap, r.model);
+      /**
+       * 价格字段一律由当前公式现算，不用 `row` 里带的值。
+       *
+       * `row` 来自内存的 lastSwitch，它是切换那一刻的快照，可能带着当时的旧公式结果
+       * （或从缓存继承的旧值）。用 withCalibratedPrice 统一现算，界面才不会再出现
+       * 「重启后还是旧数字」。原始单价优先取 row，取不到再取 preview。
+       */
+      const priceSourceRow = row
+        ? withCalibratedPrice({
+          officialInputMicros: row.officialInputMicros ?? preview?.officialInputMicros,
+          officialCacheReadMicros: row.officialCacheReadMicros ?? preview?.officialCacheReadMicros,
+          officialOutputMicros: row.officialOutputMicros ?? preview?.officialOutputMicros,
+          inputMicros: row.inputMicros,
+          cacheReadMicros: row.cacheReadMicros,
+          outputMicros: row.outputMicros,
+          currencyFx: row.currencyFx ?? preview?.currencyFx,
+          // 传给 legacy 分支用：没有原始单价时才靠它兜底
+          officialCnyPerMillion: row.officialCnyPerMillion ?? preview?.officialCnyPerMillion,
+          // 如果 row 自己没单价，借用 preview 的商家单价，保证百分比同口径
+          merchantRealCnyPerMillion: undefined,
+        }, anyFxOf(snap))
+        : null;
       return { ...(row || preview || {}), provider: r.provider, model: r.model, active: r.active, mode,
         preview: Boolean(!row && preview),
+        // 现算出的官网真实价覆盖掉快照里那份
+        ...(priceSourceRow ? {
+          officialCnyPerMillion: priceSourceRow.officialCnyPerMillion,
+          merchantRealCnyPerMillion: priceSourceRow.merchantRealCnyPerMillion,
+          officialPriceSource: priceSourceRow.officialPriceSource,
+          officialDiscount: priceSourceRow.officialDiscount,
+          effectiveFx: priceSourceRow.effectiveFx,
+          // 挂牌价直算也一起带上：界面/排查要能对比校准前后的差距
+          officialListedCnyPerMillion: priceSourceRow.officialListedCnyPerMillion,
+        } : {}),
         cacheRate: rate ?? preview?.cacheRate24h ?? null,
         cacheSource: Number.isFinite(cache?.rate) ? 'measured' : (row?.cacheSource || preview?.cacheSource),
         // p50 只表示门槛口径；打分用的是 siteLatencyMs（站点最近实测，没有则 p50 兜底）。
