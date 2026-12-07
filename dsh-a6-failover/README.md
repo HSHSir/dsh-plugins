@@ -1,3 +1,12 @@
+## 0.11.4 安装与卸载改走标准组合包通道
+
+- **故障**：插件页点「卸载」报「其他配置仍在使用这个组合包的组件，请先停用它们」，完全退出重启也卸不掉。
+- **根因**：`scripts/install.mjs` 往 `<profile>/cordis.patch.yml` 插了一段手工 `- insert:` 行，绕过组合包（bundle）生命周期——组合包停用后该行仍在 loader 里活跃，`plugin-manager` 因此判 `bundle-in-use` 拒绝卸载。
+- **修法**：`install.mjs` 不再写 profile 补丁，安装改为调用 `dsh plugin --profile <p> add <目录>` 并补 `dsh.profile.bundles`；新增 `--clean`（只清旧遗留）与 `--purge`（连带删 `$DSH_HOME/plugins` 旧副本）；不再拷贝运行时代码到 `$DSH_HOME/plugins`，避免「装两份、重启加载旧副本」。
+- **文档**：`INSTALL.txt` 与本文安装段改为「发布包/插件页安装 + 插件页卸载」；0.11.3 以前装的先跑 `--clean` 清掉手工补丁段，再回插件页卸载。
+- **验证**：`npm test` 170 项通过 / 0 失败；`check-encoding --strict` 无问题。
+- **发布**：GitHub tag `v0.11.4`（CI 自动打包 tgz 并附到 release）。npm 尚未发布，发布后本节再补。
+
 ## 0.11.3 卡片与胶囊仍不一致：卡片用错了分子
 
 - **根因**：卡片「成本/百万」用旧字段 `cnyPerMillion`（汇率 7.2），官网价用校准公式（汇率 6.6706）——同一张卡里两个单位相除，实测差 13.1 倍。
@@ -134,21 +143,15 @@
 
 ## 安装与接入
 
-**从 npm 安装（推荐）**
+**从发布包安装（推荐）**
 
 ```bash
-dsh plugin --profile desktop add dsh-a6-failover
+dsh plugin --profile desktop add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.4/dsh-a6-failover-0.11.4.tgz
 ```
 
-把 `desktop` 换成你正在用的 profile（`web` / `headless`）。也可以在 DSH「插件」页直接点市场上本插件的条目安装 —— 两种方式都不需要本机有 git。装完完全退出 DSH（含托盘进程）再重新打开。
+把 `desktop` 换成你正在用的 profile（`web` / `headless`）。也可以在 DSH「插件」页直接点市场上本插件的条目安装。装完完全退出 DSH（含托盘进程）再重新打开。
 
-**从发布包安装（备选）**
-
-```bash
-dsh plugin --profile web add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.3/dsh-a6-failover-0.11.3.tgz
-```
-
-发布包由 GitHub Releases 存档，链接里的版本号按实际发布的 tag 替换。
+> market 的条目按 git 规格安装时需要本机有 `git`；发布包与插件页安装都不要。
 
 **从源码安装**
 

@@ -13,7 +13,10 @@
 4. `INSTALL.txt` 与 README 安装段改为「插件页/市场安装 + 插件页卸载」。
 
 ### 发布
-首次发布到 npm：`pnpm add dsh-a6-failover` 即可安装，不再要求本机有 git。
+GitHub tag `v0.11.4`，CI（`.github/workflows/release.yml`）在 tag 推送时自动 `npm pack` 并把 `dsh-a6-failover-0.11.4.tgz` 附到 release。npm 尚未发布，发布后本节再补。
+
+### 验证
+`npm test` 170 项通过 / 0 失败；`scripts/check-encoding.mjs --strict` 无问题。
 
 ## 0.11.3 卡片与胶囊仍不一致：卡片用错了分子
 
