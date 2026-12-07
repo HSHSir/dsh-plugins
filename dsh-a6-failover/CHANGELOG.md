@@ -1,3 +1,31 @@
+## 0.11.5 安装脚本：先装后清，卸载不再误伤
+
+### 故障
+0.11.4 把安装/卸载改走 `dsh plugin` 后，脚本仍先把旧痕迹清干净再调用 CLI。在「0.11.3 脚本装出来的」profile 上两条路径都踩坑：
+
+- `--uninstall`：先删掉 `file:../../plugins/dsh-a6-failover` 依赖，随后 `pnpm remove` 对不存在的依赖报 `ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS`（exit 1）。脚本把这个失败归因成「桌面版 profile 被应用独占」，并跳过 `dropSelected`，留下「`bundles` 里还选着、依赖和 `node_modules` 链接都没了」的状态，重启时 `skipping profile bundle ... cannot resolve`。
+- 安装：`dsh plugin add` 失败（应用运行时会被独占）后直接 `return`，而此时依赖、链接、patch 段已被删除，插件从能用变不能用，且没有回滚。
+
+### 根因
+`main()` 里 `cleanLegacy()` 排在 `dsh plugin` 之前，失败路径不回滚；`dropSelected()` 只在 `dsh plugin remove` 成功时执行。依赖被手删后 CLI 必然失败，于是永远走不到 `dropSelected`。
+
+### 修法
+1. 顺序反转：`planInstall()` = 先 `plugin-add` 再清手工段；`planUninstall()` = 先 `plugin-remove`（或跳过）再清理。任何一步失败立即停手、不改文件，并以 exit 1 退出。
+2. 卸载前读 `dependencies`：依赖已不在就跳过 pnpm（它对缺失依赖必失败），直接改组合包选择；提示不再误报「应用独占」。
+3. 删掉 `ensureSelected()`：`dsh plugin` 的 `reconcile()` 本来就会把新依赖里的组合包写进 `dsh.profile.bundles`（实测确认），脚本再手写只会绕过文件锁与原子写。`dropSelected()` 只保留作卸载兜底，并改成备份 + 临时文件改名。
+4. 清理拆成两件事：手工 patch 段（安装/卸载/`--clean` 都清）、指向旧副本的悬空链接（只在卸载后清）。不再手改 `dependencies`，安装路径也不动 `node_modules` 链接。
+5. `removeLegacyBlock()` 只吞缩进更深的子行，同级条目保留；`- insert:` 空壳一并清掉；纯空白行归一。
+6. `--purge` 前扫其他 profile，还有谁依赖 `$DSH_HOME/plugins/dsh-a6-failover` 就拒绝并点名。
+7. `quoteArg()` 遇双引号直接报错，不再输出 cmd 下无效的 `\"`。
+
+### 验证
+隔离 `DSH_HOME` 实测四条路径：安装（依赖变 `link:`、`bundles` 自动登记、手工段删除且其他行保留）、卸载（依赖与选择一起清空）、残留场景（依赖已删 + `bundles` 仍在 → 跳过 pnpm、清掉选择、exit 0）、失败场景（`add` 必失败时 patch 文件哈希不变、exit 1）。真实 desktop patch 只读验算 23363 → 22922 字节。
+
+`npm test` 新增 `scripts/install-test.mjs`（10 项顺序与清理回归）；全套 51 个测试条目、自测 170 项通过，`check-encoding --strict` 干净。
+
+### 发布
+GitHub tag `v0.11.5`，CI 在 tag 推送时打包 `dsh-a6-failover-0.11.5.tgz` 附到 release。
+
 ## 0.11.4 安装与卸载改走标准组合包通道
 
 ### 故障

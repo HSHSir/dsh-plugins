@@ -1,3 +1,10 @@
+## 0.11.5 安装脚本：先装后清，卸载不再误伤
+
+- **故障**：0.11.4 的脚本先清旧痕迹再调 `dsh plugin`。从 0.11.3 升级上来的 profile 上，`--uninstall` 会先删掉依赖，导致 `pnpm remove` 报 `ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS`，脚本还把它说成「桌面版 profile 被应用独占」，最后留下「组合包仍被选中、依赖和链接都没了」的状态；安装失败时同样会把旧安装拆掉且不回滚。
+- **修法**：顺序反转——先 `dsh plugin add` / `remove`，成功后才清手工 patch 段与悬空链接；卸载前先看 `dependencies`，依赖不在就跳过 pnpm 直接改组合包选择；删掉多余的 `ensureSelected`（`dsh plugin` 已自动登记 `dsh.profile.bundles`）；`bundles` 兜底写改为备份 + 原子改名；`--purge` 前先确认没有别的 profile 还依赖那份副本。
+- **验证**：隔离 `DSH_HOME` 实测安装、卸载、残留、失败四条路径；`npm test` 新增 10 项顺序回归（51 个测试条目、自测 170 项全过），`check-encoding --strict` 干净。
+- **发布**：GitHub tag `v0.11.5`（CI 自动打包 tgz 并附到 release）。
+
 ## 0.11.4 安装与卸载改走标准组合包通道
 
 - **故障**：插件页点「卸载」报「其他配置仍在使用这个组合包的组件，请先停用它们」，完全退出重启也卸不掉。
@@ -137,7 +144,7 @@
 
 > 完整技术细节见 [CHANGELOG.md](./CHANGELOG.md) 与 `docs/channels-table*.md`。
 
-# A6 换商家 · dsh-a6-failover 0.11.4
+# A6 换商家 · dsh-a6-failover 0.11.5
 
 插件监测 DSH 中受管的 A6API 请求，默认匹配名称以 `a6api` 开头的 provider。启动时采用平台默认路由，沿用你在平台设置的选路偏好。健康请求直接发送给平台。
 
@@ -146,7 +153,7 @@
 **从发布包安装（推荐）**
 
 ```bash
-dsh plugin --profile desktop add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.4/dsh-a6-failover-0.11.4.tgz
+dsh plugin --profile desktop add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.5/dsh-a6-failover-0.11.5.tgz
 ```
 
 把 `desktop` 换成你正在用的 profile（`web` / `headless`）。也可以在 DSH「插件」页直接点市场上本插件的条目安装。装完完全退出 DSH（含托盘进程）再重新打开。
