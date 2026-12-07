@@ -1,22 +1,30 @@
 /**
- * 把插件装进某个 DSH profile —— 这次是**按包装**，因为设置页（浏览器半侧）只认裸包名。
+ * dsh-a6-failover 本地安装 / 清理脚本。
  *
- * 做四件事：
- *   1. 把插件拷到 $DSH_HOME/plugins/dsh-a6-failover（运行时副本，随便覆盖）；
- *   2. 在 <profile>/node_modules 里放一个指向它的 junction（放不了就复制一份）；
- *   3. 在 profile 的 package.json 里登记 file: 依赖（下次 pnpm 操作不会被当垃圾清掉）；
- *   4. 在 profile 的 cordis.patch.yml 里插入 `name: dsh-a6-failover` 那段。
+ * 为什么不再写 profile 补丁：
+ *   0.11.3 及以前，本脚本在 <profile>/cordis.patch.yml 里插一段 `- insert:` 手工行，
+ *   绕过了 DSH 的组合包（bundle）生命周期。那一行因此不受组合包停用/卸载控制：
+ *   在插件页点「卸载」会被 plugin-manager 判为 bundle-in-use
+ *   （「其他配置仍在使用这个组合包的组件，请先停用它们」），重启也卸不掉。
+ *
+ * 插件本身已经是标准组合包（package.json 的 dsh.bundle.patch 指向自带的 cordis.patch.yml），
+ * 所以安装和卸载都交给 DSH 自己，本脚本只负责：
+ *   1. 清理旧版脚本留下的痕迹（手工 patch 段、旧 `file:` 依赖、node_modules 里的副本链接）；
+ *   2. 调用 `dsh plugin`（不可用时打印插件页指引）完成标准安装；
+ *   3. `--uninstall` 走标准卸载，再清理同一批痕迹。
  *
  * 用法：
- *   node scripts/install.mjs                 # desktop（桌面版用的就是它）
- *   node scripts/install.mjs --profile web   # web
- *   node scripts/install.mjs --dry-run       # 只看会改什么
- *   node scripts/install.mjs --uninstall     # 撤销
+ *   node scripts/install.mjs --profile desktop             # 清痕迹 + 标准安装
+ *   node scripts/install.mjs --profile desktop --clean     # 只清痕迹，不安装
+ *   node scripts/install.mjs --profile desktop --uninstall # 标准卸载 + 清痕迹
+ *   node scripts/install.mjs --profile desktop --dry-run   # 只打印要做什么，不写文件
+ *   node scripts/install.mjs --profile desktop --purge     # 卸载时连 $DSH_HOME/plugins 下的旧副本一起删
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { inspectFile, scanDir } from './check-encoding.mjs';
 
@@ -24,16 +32,26 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const sourceRoot = path.resolve(here, '..');
 const PLUGIN_ID = 'a6-failover';
 const PKG = 'dsh-a6-failover';
-const BEGIN = `# >>> ${PLUGIN_ID} (installed by scripts/install.mjs — 删这段即可卸载)`;
-const END = `# <<< ${PLUGIN_ID}`;
-const DEP_SPEC = `file:../../plugins/${PKG}`;
+
+// 旧版脚本写进 profile 的标记与依赖特征：只用于清理，本版不再写入。
+const LEGACY_BEGIN = `# >>> ${PLUGIN_ID} (installed by scripts/install.mjs — 删这段即可卸载)`;
+const LEGACY_END = `# <<< ${PLUGIN_ID}`;
+const LEGACY_DEP_PREFIXES = ['file:../../plugins/', 'link:../../plugins/'];
+
+// 安装前做编码门禁的文件（与发布包一致）。
+const RUNTIME_FILES = [
+  'package.json', 'README.md', 'LICENSE', 'client.js', 'cordis.patch.yml',
+  'assets/a6-icon.png', 'lib',
+];
 
 function parseArgs(argv) {
-  const out = { profile: '', dryRun: false, uninstall: false };
+  const out = { profile: '', dryRun: false, uninstall: false, clean: false, purge: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--dry-run') out.dryRun = true;
     else if (arg === '--uninstall') out.uninstall = true;
+    else if (arg === '--clean') out.clean = true;
+    else if (arg === '--purge') out.purge = true;
     else if (arg === '--profile') out.profile = String(argv[i + 1] || '');
     else if (arg.startsWith('--profile=')) out.profile = arg.slice('--profile='.length);
   }
@@ -51,33 +69,8 @@ function existingProfiles(home) {
     .map((entry) => entry.name);
 }
 
-const RUNTIME_FILES = [
-  'package.json', 'README.md', 'LICENSE', 'client.js', 'cordis.patch.yml',
-  'assets/a6-icon.png', 'lib',
-];
-
-function copyDir(from, to) {
-  fs.mkdirSync(to, { recursive: true });
-  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-    const src = path.join(from, entry.name);
-    const dst = path.join(to, entry.name);
-    if (entry.isDirectory()) copyDir(src, dst);
-    else fs.copyFileSync(src, dst);
-  }
-}
-
-function copyRuntime(from, to) {
-  fs.mkdirSync(to, { recursive: true });
-  for (const rel of RUNTIME_FILES) {
-    const src = path.join(from, rel);
-    const dst = path.join(to, rel);
-    if (!fs.existsSync(src)) throw new Error(`运行文件缺失：${rel}`);
-    if (fs.statSync(src).isDirectory()) copyDir(src, dst);
-    else {
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
-    }
-  }
+function isLink(target) {
+  try { return fs.lstatSync(target).isSymbolicLink(); } catch { return false; }
 }
 
 function removePath(target) {
@@ -85,53 +78,21 @@ function removePath(target) {
   try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* 链接坏了就算了 */ }
 }
 
-function isLink(target) {
-  try { return fs.lstatSync(target).isSymbolicLink(); } catch { return false; }
+function backupThenWrite(file, text) {
+  const backup = `${file}.bak-${Date.now()}`;
+  fs.copyFileSync(file, backup);
+  fs.writeFileSync(file, text, 'utf8');
+  return path.basename(backup);
 }
 
-/** 放一个 junction 指向插件目录；Windows 上不需要管理员权限。 */
-function linkInto(from, to) {
-  removePath(to);
-  try {
-    fs.symlinkSync(from, to, 'junction');
-    return 'junction';
-  } catch {
-    copyDir(from, to);
-    return 'copy';
-  }
-}
-
-const BLOCK = `${BEGIN}
-- insert:
-    - id: ${PLUGIN_ID}
-      # 必须是裸包名：设置页（浏览器半侧）只挂在包名行上
-      name: ${PKG}
-      config:
-        enabled: true
-        providerPattern: '^a6api'
-        defaultControlBase: https://a6api.vip
-        # 想让它「切不动就换另一张令牌」时，加一条备用路由：
-        # fallbackRoutes:
-        #   - provider: a6api-a6-2
-        #     model: deepseek-v4.1-flash-1017
-${END}`;
-
-function bodyOf(text) {
-  return text
-    .split('\n')
-    .map((line) => line.replace(/(^|\s)#.*$/, ''))
-    .filter((line) => line.trim().length > 0)
-    .join('\n')
-    .trim();
-}
-
-export function removeBlock(text) {
+/** 去掉旧版脚本写入的手工 patch 段（含更老的无标记格式）。 */
+export function removeLegacyBlock(text) {
   let next = text;
   for (;;) {
-    const begin = next.indexOf(BEGIN);
+    const begin = next.indexOf(LEGACY_BEGIN);
     if (begin < 0) break;
-    const end = next.indexOf(END, begin);
-    next = `${next.slice(0, begin)}${end >= 0 ? next.slice(end + END.length).replace(/^\n/, '') : ''}`;
+    const end = next.indexOf(LEGACY_END, begin);
+    next = `${next.slice(0, begin)}${end >= 0 ? next.slice(end + LEGACY_END.length).replace(/^\n/, '') : ''}`;
   }
   // 老版本（file 路径行、无标记）写的段：一并清掉
   const lines = next.split('\n');
@@ -145,39 +106,128 @@ export function removeBlock(text) {
     out.push(lines[i]);
   }
   next = out.join('\n').replace(/\n{3,}/g, '\n\n');
-  return bodyOf(next) === '' ? '[]\n' : next;
+  const body = next.split('\n').map((line) => line.replace(/(^|\s)#.*$/, '')).filter((line) => line.trim()).join('\n').trim();
+  return body === '' ? '[]\n' : next;
 }
 
-export function addBlock(text) {
-  const cleaned = removeBlock(text);
-  const body = bodyOf(cleaned);
-  if (body === '' || body === '[]') {
-    const replaced = cleaned.replace(/^[ \t]*\[\][ \t]*$/m, BLOCK);
-    if (replaced !== cleaned) return replaced.endsWith('\n') ? replaced : `${replaced}\n`;
-    return `${BLOCK}\n`;
-  }
-  return `${cleaned.replace(/\s*$/, '')}\n\n${BLOCK}\n`;
+/** 读 profile 的 package.json；坏文件返回 null，让调用方跳过而不是报错。 */
+function readProfileJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-function patchPackageJson(profileDir, { add }) {
-  const file = path.join(profileDir, 'package.json');
-  if (!fs.existsSync(file)) return null;
-  const raw = fs.readFileSync(file, 'utf8');
-  let json;
-  try { json = JSON.parse(raw); } catch { return 'package.json 不是合法 JSON，跳过（不影响插件运行）'; }
-  json.dependencies = json.dependencies && typeof json.dependencies === 'object' ? json.dependencies : {};
-  const had = Object.prototype.hasOwnProperty.call(json.dependencies, PKG);
-  if (add) {
-    if (had && json.dependencies[PKG] === DEP_SPEC) return null;
-    json.dependencies[PKG] = DEP_SPEC;
-  } else {
-    if (!had) return null;
-    delete json.dependencies[PKG];
+/**
+ * 清理旧版安装留下的三类痕迹。返回做过的每件事，供 dry-run 打印。
+ * 只动「旧脚本特征」的东西：市场/插件页装的依赖、指向源码目录的链接都不碰。
+ */
+function cleanLegacy({ profileDir, pluginDir, dryRun }) {
+  const done = [];
+  const patchFile = path.join(profileDir, 'cordis.patch.yml');
+  const packageFile = path.join(profileDir, 'package.json');
+  const linkPath = path.join(profileDir, 'node_modules', PKG);
+
+  // 1) 手工 patch 段
+  if (fs.existsSync(patchFile)) {
+    const text = fs.readFileSync(patchFile, 'utf8');
+    if (text.includes(PLUGIN_ID)) {
+      const next = removeLegacyBlock(text);
+      if (next !== text) {
+        if (!dryRun) {
+          const backup = backupThenWrite(patchFile, next);
+          done.push(`已移除手工 patch 段（备份：${backup}）`);
+        } else done.push('将移除手工 patch 段');
+      }
+    }
   }
-  const backup = `${file}.bak-${Date.now()}`;
-  fs.copyFileSync(file, backup);
-  fs.writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
-  return `${add ? '已登记' : '已移除'}依赖 ${PKG}（备份：${path.basename(backup)}）`;
+
+  // 2) 旧脚本登记的 file: 依赖
+  const json = fs.existsSync(packageFile) ? readProfileJson(packageFile) : null;
+  if (json && json.dependencies && typeof json.dependencies === 'object') {
+    const spec = json.dependencies[PKG];
+    const legacy = typeof spec === 'string' && LEGACY_DEP_PREFIXES.some((p) => spec.startsWith(p));
+    if (legacy) {
+      if (!dryRun) {
+        const next = { ...json };
+        delete next.dependencies[PKG];
+        const backup = backupThenWrite(packageFile, `${JSON.stringify(next, null, 2)}\n`);
+        done.push(`已移除旧依赖 ${PKG}（备份：${backup}）`);
+      } else done.push(`将移除旧依赖 ${PKG}（当前：${spec}）`);
+    }
+  }
+
+  // 3) node_modules 里指向旧运行时副本（$DSH_HOME/plugins/<pkg>）的链接
+  if (isLink(linkPath)) {
+    let target = '';
+    try { target = fs.realpathSync(linkPath); } catch { target = ''; }
+    const sameAsCopy = target && path.resolve(target) === path.resolve(pluginDir);
+    if (sameAsCopy) {
+      if (!dryRun) { removePath(linkPath); done.push(`已移除旧副本链接 ${linkPath}`); }
+      else done.push(`将移除旧副本链接 ${linkPath}`);
+    }
+  }
+
+  return done;
+}
+
+/** 给可能含空格的参数加引号；命令整串交给 shell，避免 shell:true 配 args 的弃用告警。 */
+function quoteArg(value) {
+  return /[\s"]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+}
+
+/** 探测 PATH 里是否有可用的 dsh CLI（Windows 上是 dsh.cmd）。 */
+function detectDsh() {
+  const probe = spawnSync('dsh --version', { shell: true, encoding: 'utf8' });
+  return probe.status === 0;
+}
+
+function runDsh(args, dryRun) {
+  const line = `dsh ${args.map(quoteArg).join(' ')}`;
+  if (dryRun) { console.log(`将执行：${line}`); return 0; }
+  console.log(`执行：${line}`);
+  const result = spawnSync(line, { shell: true, stdio: 'inherit' });
+  return result.status ?? 1;
+}
+
+/** 把包名补进 profile 的 dsh.profile.bundles，让组合包被选中（与插件页安装一致）。 */
+function ensureSelected(profileDir, { dryRun }) {
+  const packageFile = path.join(profileDir, 'package.json');
+  const json = readProfileJson(packageFile);
+  if (!json) return 'package.json 读不了，跳过组合包登记';
+  const dsh = json.dsh && typeof json.dsh === 'object' ? json.dsh : (json.dsh = {});
+  const profile = dsh.profile && typeof dsh.profile === 'object' ? dsh.profile : (dsh.profile = {});
+  const bundles = Array.isArray(profile.bundles) ? profile.bundles : (profile.bundles = []);
+  if (bundles.includes(PKG)) return null;
+  if (dryRun) return `将把 ${PKG} 补进 dsh.profile.bundles`;
+  bundles.push(PKG);
+  const backup = backupThenWrite(packageFile, `${JSON.stringify(json, null, 2)}\n`);
+  return `已把 ${PKG} 补进 dsh.profile.bundles（备份：${backup}）`;
+}
+
+function dropSelected(profileDir, { dryRun }) {
+  const packageFile = path.join(profileDir, 'package.json');
+  const json = readProfileJson(packageFile);
+  if (!json || !json.dsh || !json.dsh.profile || !Array.isArray(json.dsh.profile.bundles)) return null;
+  const bundles = json.dsh.profile.bundles;
+  if (!bundles.includes(PKG)) return null;
+  if (dryRun) return `将从 dsh.profile.bundles 移除 ${PKG}`;
+  json.dsh.profile.bundles = bundles.filter((name) => name !== PKG);
+  const backup = backupThenWrite(packageFile, `${JSON.stringify(json, null, 2)}\n`);
+  return `已从 dsh.profile.bundles 移除 ${PKG}（备份：${backup}）`;
+}
+
+function checkEncoding() {
+  const issues = RUNTIME_FILES.flatMap((rel) => {
+    const target = path.join(sourceRoot, rel);
+    if (!fs.existsSync(target)) return [];
+    if (fs.statSync(target).isDirectory()) return scanDir(target);
+    if (!/\.(js|mjs|cjs|json|md|ya?ml)$/.test(target)) return [];
+    const info = inspectFile(target);
+    return info.ok ? [] : [info];
+  });
+  if (issues.length > 0) {
+    console.error(`源文件编码检查失败：${issues.map((item) => path.relative(sourceRoot, item.path)).join(', ')}`);
+    console.error('请先把这些文件保存为 UTF-8 无 BOM，再重新安装。');
+    process.exit(1);
+  }
 }
 
 const main = () => {
@@ -197,82 +247,80 @@ const main = () => {
   }
 
   const profileDir = path.join(home, 'profiles', profile);
-  const patchFile = path.join(profileDir, 'cordis.patch.yml');
   const pluginDir = path.join(home, 'plugins', PKG);
-  const linkPath = path.join(profileDir, 'node_modules', PKG);
 
-  const patchText = fs.existsSync(patchFile) ? fs.readFileSync(patchFile, 'utf8') : '[]\n';
+  console.log(`目标：${home} / profile=${profile}`);
+  console.log(`插件目录：${sourceRoot}`);
+  if (args.dryRun) console.log('（dry-run：不写任何文件）');
 
-  if (args.uninstall) {
-    console.log(`目标：${home} / profile=${profile}`);
-    if (!args.dryRun) {
-      if (patchText.includes(PLUGIN_ID)) {
-        const backup = `${patchFile}.bak-${Date.now()}`;
-        fs.copyFileSync(patchFile, backup);
-        fs.writeFileSync(patchFile, removeBlock(patchText), 'utf8');
-        console.log(`已移除 patch 段（备份：${path.basename(backup)}）`);
-      } else {
-        console.log('patch 里没有 a6-failover 段。');
-      }
-      console.log(patchPackageJson(profileDir, { add: false }) || 'package.json 里没有该依赖。');
-      removePath(linkPath);
-      console.log(`已移除 ${linkPath}`);
-      removePath(pluginDir);
-      console.log(`已删除插件目录 ${pluginDir}`);
-    }
-    console.log('\n重启 DSH 生效。');
+  const legacy = cleanLegacy({ profileDir, pluginDir, dryRun: args.dryRun });
+  for (const line of legacy) console.log(line);
+  if (legacy.length === 0) console.log('profile 里没有旧版脚本留下的痕迹。');
+
+  if (args.clean) {
+    console.log('\n只做清理，未安装。安装：去掉 --clean 重跑本脚本。');
     return;
   }
 
-  console.log(`目标：${home} / profile=${profile}`);
-  console.log(`运行时代码：${pluginDir}`);
-  console.log(`profile 内的包位置：${linkPath}`);
-  if (args.dryRun) console.log('（dry-run：不写任何文件）');
-
-  if (!args.dryRun) {
-    const encodingIssues = RUNTIME_FILES
-      .flatMap((rel) => {
-        const target = path.join(sourceRoot, rel);
-        if (!fs.existsSync(target)) return [];
-        if (fs.statSync(target).isDirectory()) return scanDir(target);
-        if (!/\.(js|mjs|cjs|json|md|ya?ml)$/.test(target)) return [];
-        const info = inspectFile(target);
-        return info.ok ? [] : [info];
-      });
-    if (encodingIssues.length > 0) {
-      console.error(`源文件编码检查失败：${encodingIssues.map((item) => path.relative(sourceRoot, item.path)).join(', ')}`);
-      console.error('请先把这些文件保存为 UTF-8 无 BOM，再重新安装。');
-      process.exit(1);
+  // 标准卸载：先让 DSH 自己摘掉组合包，再清痕迹与可选副本。
+  if (args.uninstall) {
+    let unloaded = false;
+    if (detectDsh()) {
+      unloaded = runDsh(['plugin', '--profile', profile, 'remove', PKG], args.dryRun) === 0;
+      if (!args.dryRun && unloaded) console.log('已通过 dsh plugin 卸载。');
+      else if (!args.dryRun) console.error('dsh plugin 卸载失败（可能是桌面版 profile 被应用独占），请在插件页卸载。');
+    } else {
+      console.error('PATH 里没有 dsh，请在 DSH「插件」页卸载。');
     }
-    removePath(pluginDir);
-    copyDir(sourceRoot, pluginDir);
-    console.log('已拷贝插件文件。');
-
-    const mode = linkInto(pluginDir, linkPath);
-    console.log(mode === 'junction'
-      ? `已在 node_modules 里建立 junction → ${pluginDir}`
-      : `node_modules 里的 junction 建不了，改成复制一份（注意：以后 pnpm 操作可能清掉，重跑本脚本即可）`);
-
-    console.log(patchPackageJson(profileDir, { add: true }) || `package.json 已登记过 ${PKG}。`);
-
-    if (fs.existsSync(patchFile)) {
-      const backup = `${patchFile}.bak-${Date.now()}`;
-      fs.copyFileSync(patchFile, backup);
-      console.log(`已备份 patch：${path.basename(backup)}`);
+    if (unloaded) {
+      const dropped = dropSelected(profileDir, { dryRun: args.dryRun });
+      if (dropped) console.log(dropped);
     }
-    fs.writeFileSync(patchFile, addBlock(patchText), 'utf8');
-    console.log('已写入 patch 段（name: dsh-a6-failover）。');
+    if (args.purge) {
+      if (fs.existsSync(pluginDir)) {
+        if (args.dryRun) console.log(`将删除旧运行时副本 ${pluginDir}`);
+        else { removePath(pluginDir); console.log(`已删除旧运行时副本 ${pluginDir}`); }
+      }
+    }
+    console.log('\n插件页应已不再出现该条目；若仍在，刷新页面或重启 DSH。');
+    return;
   }
+
+  // 标准安装：交给 DSH（插件页内部走同一个 plugin-manager 流程）。
+  if (!args.dryRun) checkEncoding();
+
+  if (!detectDsh()) {
+    console.log(`
+PATH 里没有 dsh，请在 DSH 里安装：
+  1. 打开「插件」页 →「添加插件」→ 选择本地目录：
+       ${sourceRoot}
+  2. 装好后如果该条目是关闭状态，点一下开关启用。
+`);
+    return;
+  }
+
+  const code = runDsh(['plugin', '--profile', profile, 'add', sourceRoot], args.dryRun);
+  if (code !== 0) {
+    console.error(`
+dsh plugin 安装失败（桌面版 profile 会被应用独占，属正常限制）。
+请在 DSH 里安装：
+  「插件」页 →「添加插件」→ 选择本地目录 ${sourceRoot}
+`);
+    return;
+  }
+
+  const selected = ensureSelected(profileDir, { dryRun: args.dryRun });
+  if (selected) console.log(selected);
 
   console.log(`
 下一步：
-  1. 完全退出 DeepSeek Harness（托盘也退），再打开；
-  2. 打开「设置」——左侧会多出一栏「A6 换商家」（如果没出现，说明浏览器半侧没被加载）；
-  3. 也可以用命令行确认宿主半侧在跑：
+  1. 完全退出 DeepSeek Harness（含托盘进程），再打开；
+  2. 打开「设置」——左侧会多出一栏「A6 换商家」；
+  3. 命令行确认宿主半侧在跑：
        Invoke-RestMethod http://127.0.0.1:<端口>/a6-failover/status
 
-临时停用：把那段里的 enabled 改成 false；彻底卸载：
-  node scripts/install.mjs --profile ${profile} --uninstall
+停用与卸载都在 DSH 里做：插件页点开关停用，点「卸载」移除。
+本脚本的清理路径：node scripts/install.mjs --profile ${profile} --clean
 `);
 };
 

@@ -50,7 +50,7 @@ for (const rel of included) {
   fs.cpSync(src, dst, { recursive: true });
 }
 
-fs.writeFileSync(path.join(staging, 'INSTALL.txt'), `dsh-a6-failover v${pkg.version}\n\n安装：\n1. 解压此 ZIP。\n2. 在解压目录打开终端并运行：node scripts/install.mjs\n3. 完全退出并重新打开 DSH（包括托盘进程）。\n\n安装 CLI web profile：node scripts/install.mjs --profile web\n卸载：node scripts/install.mjs --uninstall\n\n要求：Windows、DeepSeek Harness、Node.js 18 或更新版本。\n首次安装默认使用 DSH_HOME；未设置时为 %USERPROFILE%\\.dsh。\n图标：assets\\a6-icon.png\n`,'utf8');
+fs.writeFileSync(path.join(staging, 'INSTALL.txt'), `dsh-a6-failover v${pkg.version} · Windows 安装与卸载\n\n安装（推荐）：\n1. 在 DSH「插件」页点市场上本插件条目安装，或用「添加插件」选择本地目录。\n2. 装好后若条目是关闭状态，点开关启用。\n3. 完全退出 DSH（含托盘进程），再重新打开。\n\n源码目录安装（开发自测）：\n  在解压目录运行 node scripts/install.mjs --profile desktop\n  CLI web profile 换成 --profile web；自定义数据目录先设置 DSH_HOME。\n  该脚本只清理旧版遗留并调用 dsh plugin，不再修改 profile 的 cordis.patch.yml。\n\n卸载：在 DSH「插件」页点「卸载」。\n  若提示「其他配置仍在使用这个组合包的组件」，先运行：\n  node scripts/install.mjs --profile desktop --clean\n\n要求：Windows、DeepSeek Harness、Node.js 18 或更新版本。\n图标：assets\\a6-icon.png\n`,'utf8');
 
 const command = `Compress-Archive -Path '${staging}\\*' -DestinationPath '${zip}' -CompressionLevel Optimal`;
 const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', command], { encoding: 'utf8' });

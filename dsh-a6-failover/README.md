@@ -128,27 +128,35 @@
 
 > 完整技术细节见 [CHANGELOG.md](./CHANGELOG.md) 与 `docs/channels-table*.md`。
 
-# A6 换商家 · dsh-a6-failover 0.11.3
+# A6 换商家 · dsh-a6-failover 0.11.4
 
 插件监测 DSH 中受管的 A6API 请求，默认匹配名称以 `a6api` 开头的 provider。启动时采用平台默认路由，沿用你在平台设置的选路偏好。健康请求直接发送给平台。
 
 ## 安装与接入
 
-**从 Release 安装（推荐，市场「发现」页展示的就是这条）**
+**从 npm 安装（推荐）**
+
+```bash
+dsh plugin --profile desktop add dsh-a6-failover
+```
+
+把 `desktop` 换成你正在用的 profile（`web` / `headless`）。也可以在 DSH「插件」页直接点市场上本插件的条目安装 —— 两种方式都不需要本机有 git。装完完全退出 DSH（含托盘进程）再重新打开。
+
+**从发布包安装（备选）**
 
 ```bash
 dsh plugin --profile web add https://github.com/HSHSir/dsh-plugins/releases/download/v0.11.3/dsh-a6-failover-0.11.3.tgz
 ```
 
-把 `web` 换成你正在用的 profile（`desktop` / `headless`）。装完完全退出 DSH（含托盘进程）再重新打开。
+发布包由 GitHub Releases 存档，链接里的版本号按实际发布的 tag 替换。
 
 **从源码安装**
 
-1. 准备已启动过的 DSH profile，使用 Node.js 18.17 或以上版本。在 `dsh-a6-failover/` 目录运行 `node scripts/install.mjs --profile desktop`。CLI Web 用户将 `desktop` 换为 `web`。自定义 DSH 数据目录时，先设置 `DSH_HOME`。
+1. 准备已启动过的 DSH profile，使用 Node.js 18.17 或以上版本。在 `dsh-a6-failover/` 目录运行 `node scripts/install.mjs --profile desktop`。CLI Web 用户将 `desktop` 换为 `web`。自定义 DSH 数据目录时，先设置 `DSH_HOME`。该脚本只清理旧版遗留并调用 `dsh plugin`，**不再修改 profile 的 `cordis.patch.yml`**。
 2. 完全退出 DSH（包括托盘进程），再重新打开。在 DSH 中配置 A6API provider、模型和模型 API 密钥。
 3. 打开设置中的「A6 换商家」，核对版本、启用状态、provider 匹配规则和控制面站点，填写该站点的系统访问令牌和用户 ID 后保存。默认控制面为 `https://a6api.vip`。模型 API 密钥用于模型调用，系统访问令牌用于查询与切换商家。
 
-设置页覆盖值保存在 DSH 数据目录的 `a6-failover/config.json`。点击「清除本地覆盖」可恢复 profile 配置。使用脚本安装后，可从解压目录运行 `node scripts/install.mjs --profile desktop --uninstall` 卸载。
+设置页覆盖值保存在 DSH 数据目录的 `a6-failover/config.json`。点击「清除本地覆盖」可恢复 profile 配置。**启用、停用、卸载都在 DSH 的插件页完成**：0.11.3 以前的脚本往 `cordis.patch.yml` 写过一段手工行，那段行不受组合包控制，插件页点「卸载」会报「其他配置仍在使用这个组合包的组件」；先运行 `node scripts/install.mjs --profile desktop --clean` 清掉它，再点卸载。
 
 ## 路由策略
 

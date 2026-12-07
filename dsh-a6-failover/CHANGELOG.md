@@ -1,3 +1,20 @@
+## 0.11.4 安装与卸载改走标准组合包通道
+
+### 故障
+插件页点「卸载」报「其他配置仍在使用这个组合包的组件，请先停用它们」，完全退出重启也卸不掉。
+
+### 根因
+`scripts/install.mjs` 往 `<profile>/cordis.patch.yml` 追加了一段用户层补丁 `- insert: { id: a6-failover, name: dsh-a6-failover, ... }`。这段行独立于组合包（bundle）的生命周期：组合包停用后它仍在 loader 里活跃，plugin-manager 的 `removeBundle` 因此按「行仍在使用」拒绝卸载（错误码 `bundle-in-use`）。
+
+### 修法
+1. `install.mjs` 不再写 profile 补丁。安装改为调用 `dsh plugin --profile <p> add <目录>`（没有 dsh 时提示走插件页「添加插件」），并补 `dsh.profile.bundles`；
+2. `--uninstall` 走标准卸载；新增 `--clean`（只清旧遗留）与 `--purge`（连 `$DSH_HOME/plugins` 里的旧副本一起删）；
+3. 不再把运行时代码拷到 `$DSH_HOME/plugins`，避免「装两份、重启加载旧副本」；
+4. `INSTALL.txt` 与 README 安装段改为「插件页/市场安装 + 插件页卸载」。
+
+### 发布
+首次发布到 npm：`pnpm add dsh-a6-failover` 即可安装，不再要求本机有 git。
+
 ## 0.11.3 卡片与胶囊仍不一致：卡片用错了分子
 
 ### 故障
