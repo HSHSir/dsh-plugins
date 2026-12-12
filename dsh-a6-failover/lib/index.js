@@ -13,6 +13,7 @@
 
 import { defaultsForForm, isManagedProvider, normalizeConfig } from './config.js';
 import { guardedStream } from './stream-guard.js';
+import { compactDiagnosis, formatDiagnosis } from './diagnose.js';
 import { createStore, readModelProbeRouting, resolveDshHome } from './state.js';
 import { createSwitcher } from './switcher.js';
 import { createBaseURLResolver } from './settings-probe.js';
@@ -198,6 +199,10 @@ export function apply(ctx, config) {
       options,
       cfg: activeConfig,
       openStream: open,
+      // 诊断里要写上「到底是哪个 baseURL 连不上」，用户才能直接去验证。
+      resolveBaseURL: (p) => {
+        try { return baseURL(p) || activeSwitcher.resolveSite(p)?.controlBase || ''; } catch { return ''; }
+      },
       planSwitch: (args) => activeSwitcher.planSwitch({ ...args, failedChannelId: requestPin?.channelId, failedGeneration: requestGeneration }),
       onFailure: (failure) => {
         const evidence = failure.evidence;
@@ -314,7 +319,22 @@ export function apply(ctx, config) {
       } catch (error) {
         options.signal?.throwIfAborted();
         if (error?.code !== 'A6_ROUTE_NOT_READY') throw error;
-        yield { type: 'finish', reason: { kind: 'error', failure: { code: error.code, message: error.message } } };
+        // 带上 diagnosis：DSH 只显示 message，所以 message 必须是可执行的完整说明。
+        const diagnosis = error.diagnosis || null;
+        if (diagnosis) {
+          store.logEvent({ type: 'route-blocked', provider, model: options.model, ...compactDiagnosis(diagnosis) });
+        }
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: error.code,
+              message: diagnosis ? formatDiagnosis(diagnosis) : error.message,
+              ...(diagnosis ? { diagnosis } : {}),
+            },
+          },
+        };
         return;
       }
       try { yield* guarded(); } finally { for (const finish of leases.values()) finish(); }

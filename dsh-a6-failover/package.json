@@ -1,83 +1,83 @@
 {
-  "name": "dsh-a6-failover",
-  "version": "0.11.5",
-  "description": "DSH a6-failover: switch A6API merchants when model responses fail; price by real usage, drop merchants over 70% of official cost.",
-  "icon": "assets/a6-icon.png",
-  "type": "module",
-  "main": "lib/index.js",
-  "exports": {
-    ".": "./lib/index.js",
-    "./client": "./client.js",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "lib",
-    "client.js",
-    "cordis.patch.yml",
-    "README.md",
-    "LICENSE",
-    "assets/a6-icon.png",
-    "scripts/install.mjs",
-    "scripts/check-encoding.mjs",
-    "scripts/self-test.mjs",
-    "scripts/guard-test.mjs",
-    "scripts/delivery-test.mjs",
-    "scripts/routing-test.mjs",
-    "scripts/install-test.mjs",
-    "scripts/package-release.mjs"
-  ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-settings"
-      ]
-    }
-  },
-  "engines": {
-    "node": ">=18.17.0",
-    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
-  },
-  "scripts": {
-    "test": "node --unhandled-rejections=strict --test scripts/self-test.mjs scripts/guard-test.mjs scripts/routing-test.mjs scripts/delivery-test.mjs scripts/install-test.mjs",
-    "self-test": "node scripts/self-test.mjs",
-    "package:release": "node scripts/package-release.mjs"
-  },
-  "license": "MIT",
-  "author": "HSHSir",
-  "homepage": "https://github.com/HSHSir/dsh-plugins/tree/main/dsh-a6-failover#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/HSHSir/dsh-plugins.git",
-    "directory": "dsh-a6-failover"
-  },
-  "bugs": {
-    "url": "https://github.com/HSHSir/dsh-plugins/issues"
-  },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "cordis",
-    "a6api",
-    "new-api",
-    "failover",
-    "router",
-    "provider",
-    "cost",
-    "usage",
-    "cache",
-    "fallback",
-    "relay",
-    "merchant-switch",
-    "billing"
-  ],
-  "publishConfig": {
-    "registry": "https://registry.npmjs.org/",
-    "access": "public"
-  }
+    "name":  "dsh-a6-failover",
+    "version":  "0.11.6",
+    "description":  "DSH a6-failover: switch A6API merchants when model responses fail; price by real usage, drop merchants over 70% of official cost.",
+    "icon":  "assets/a6-icon.png",
+    "type":  "module",
+    "main":  "lib/index.js",
+    "exports":  {
+                    ".":  "./lib/index.js",
+                    "./client":  "./client.js",
+                    "./package.json":  "./package.json"
+                },
+    "files":  [
+                  "lib",
+                  "client.js",
+                  "cordis.patch.yml",
+                  "README.md",
+                  "LICENSE",
+                  "assets/a6-icon.png",
+                  "scripts/install.mjs",
+                  "scripts/check-encoding.mjs",
+                  "scripts/self-test.mjs",
+                  "scripts/guard-test.mjs",
+                  "scripts/delivery-test.mjs",
+                  "scripts/routing-test.mjs",
+                  "scripts/install-test.mjs",
+                  "scripts/package-release.mjs"
+              ],
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-locale",
+                                              "@deepseek-ai/dsh-client-ui-settings"
+                                          ]
+                           }
+            },
+    "engines":  {
+                    "node":  "\u003e=18.17.0",
+                    "dsh":  "\u003e=0.2.1-rc.2 \u003c0.4.0-0"
+                },
+    "scripts":  {
+                    "test":  "node --unhandled-rejections=strict --test scripts/self-test.mjs scripts/guard-test.mjs scripts/routing-test.mjs scripts/delivery-test.mjs scripts/install-test.mjs scripts/diagnose-test.mjs scripts/control-unusable-test.mjs scripts/stream-diagnosis-test.mjs",
+                    "self-test":  "node scripts/self-test.mjs",
+                    "package:release":  "node scripts/package-release.mjs"
+                },
+    "license":  "MIT",
+    "author":  "HSHSir",
+    "homepage":  "https://github.com/HSHSir/dsh-plugins/tree/main/dsh-a6-failover#readme",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/HSHSir/dsh-plugins.git",
+                       "directory":  "dsh-a6-failover"
+                   },
+    "bugs":  {
+                 "url":  "https://github.com/HSHSir/dsh-plugins/issues"
+             },
+    "keywords":  [
+                     "dsh",
+                     "dsh-plugin",
+                     "deepseek-harness",
+                     "cordis",
+                     "a6api",
+                     "new-api",
+                     "failover",
+                     "router",
+                     "provider",
+                     "cost",
+                     "usage",
+                     "cache",
+                     "fallback",
+                     "relay",
+                     "merchant-switch",
+                     "billing"
+                 ],
+    "publishConfig":  {
+                          "registry":  "https://registry.npmjs.org/",
+                          "access":  "public"
+                      }
 }

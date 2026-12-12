@@ -71,12 +71,29 @@ export function buildStatus({ cfg, store, switcher, version = '', now = Date.now
   const events = history.slice(-14);
   const evidence = history.filter(event => event.type === 'format-anomaly').slice(-20);
   const lastSwitch = events.filter((event) => event.type === 'switched').slice(-1)[0] || null;
+  /**
+   * 最近一次「不可用」诊断：设置页顶部的红条用它。
+   * 取最近一条带 hint 的失败事件——control-unusable / failure-diagnosed /
+   * route-blocked 都带同样的字段，页面不必区分类型。
+   */
+  const diagnosisFeed = history.filter(event => event.severity && event.title);
+  const lastDiagnosis = diagnosisFeed.slice(-1)[0] || null;
 
   return {
     ok: true,
     version,
     evidence,
     now,
+    lastDiagnosis: lastDiagnosis ? {
+      code: lastDiagnosis.code || '',
+      severity: lastDiagnosis.severity || 'degraded',
+      kind: lastDiagnosis.kind || 'control',
+      title: lastDiagnosis.title || '',
+      hint: lastDiagnosis.hint || '',
+      at: lastDiagnosis.at || 0,
+      provider: lastDiagnosis.provider || '',
+      model: lastDiagnosis.model || '',
+    } : null,
     plugin: {
       enabled: cfg.enabled,
       providerPattern: cfg.providerPattern,

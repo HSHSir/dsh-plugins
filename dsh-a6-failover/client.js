@@ -750,6 +750,37 @@ window.__ModuleLoader__.load({
         })));
     }
 
+    /**
+     * 失败诊断卡：把「发生了什么 / 为什么 / 怎么办」摊开。
+     *
+     * 只显示一条（最近一次）。历史上这里只有「最近事件」表格，
+     * 而事件里的 code 是折叠过的，用户看不懂；诊断卡片补的就是
+     * 「这句话对应的操作是什么」。severity=fatal 用红色，degraded 用中性提示。
+     */
+    function Diagnosis({ d }) {
+      const fatal = d.severity === 'fatal';
+      const accent = fatal ? '#d4574a' : 'rgba(128,128,128,.6)';
+      const when = d.at ? new Date(d.at).toLocaleString() : '';
+      return h('div', {
+        style: {
+          border: `1px solid ${fatal ? 'rgba(212,87,74,.55)' : 'rgba(128,128,128,.28)'}`,
+          borderRadius: 10, padding: '12px 14px', marginTop: 8,
+        },
+      },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontWeight: 600, color: accent } }, fatal ? '需要处理' : '提示'),
+          h('span', { style: { fontWeight: 600 } }, d.title || ''),
+          d.code ? h('code', { style: S.hint }, d.code) : null,
+          d.model ? h('span', { style: S.hint }, `${d.provider || ''} / ${d.model}`) : null,
+          h('span', { style: { flex: 1 } }),
+          h('span', { style: S.hint }, when)),
+        d.cause ? h('div', { style: { marginTop: 6, fontSize: 13 } }, `原因：${d.cause}`) : null,
+        d.hint ? h('div', { style: { marginTop: 6, fontSize: 13, color: accent } }, `解决：${d.hint}`) : null,
+        h('div', { style: { ...S.hint, marginTop: 6 } },
+          '同一事件的完整记录见下方「最近事件」，字段化日志在 ',
+          h('code', null, '~/.dsh/a6-failover/events.jsonl')));
+    }
+
     function Evidence({ events }) {
       const [feedback, setFeedback] = React.useState('');
       const entries = events.filter(e => e.type === 'format-anomaly').slice(-20).reverse();
@@ -972,6 +1003,9 @@ window.__ModuleLoader__.load({
           h('button', { style: S.btn, onClick: loadStatus }, '刷新状态')),
 
         h(Strategy, { strategy: data.strategy, version: data.version, enabled: plugin.enabled, reload: loadStatus }),
+        // 最近的失败诊断：只在有内容时出现，出现在最上方——
+        // 用户遇到「跑不动」时第一眼要看的是这里，而不是底下几十行配置。
+        data.lastDiagnosis ? h(Diagnosis, { d: data.lastDiagnosis }) : null,
         h(Evidence, { events: data.evidence ?? data.events ?? [] }),
 
         // 设置表单

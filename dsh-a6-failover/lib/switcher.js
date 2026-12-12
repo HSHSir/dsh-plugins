@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { belowContextFloor, cacheRatesFromSubscriptions, rankFastestHalf, refreshCandidateCache, withCalibratedPrice } from './selector.js';
 import { guessControlBase, isManagedProvider } from './config.js';
+import { compactDiagnosis, diagnoseControlFailure, isConnectFailure } from './diagnose.js';
 
 function normBase(url) {
   return controlOrigin(url);
@@ -108,6 +109,35 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
     const limit = Number(cfg.controlUnavailableMs) || 0;
     if (!(limit > 0)) return false;
     return Date.now() - since >= limit;
+  }
+
+  /**
+   * 控制面「不是连不上、但也没法用」的错误码。
+   *
+   * 0.11.4 的现场：apex 域名退化成停靠页，`listPins` 拿到 200 + HTML → `A6_BAD_JSON`。
+   * 这类错误码既不进 `noteControlFailure`，也不满足 `controlDeadFor`，于是
+   * `ensurePlatform` 每次都走到「抛 A6_ROUTE_NOT_READY」，熔断永远不触发，
+   * 每一轮对话都失败——用户看了两周也猜不到是域名不对。
+   * 所以这里把「控制面回了东西但回的不能用」也归入不可用，按同样的熔断/降级路径处理。
+   */
+  const UNUSABLE_CONTROL_CODES = new Set([
+    'A6_BAD_JSON', 'A6_TOO_LARGE', 'A6_REJECTED', 'A6_BAD_PINS', 'A6_CONTROL_ORIGIN',
+    // a6.js 把 fetch / DNS / TCP 的失败统一包成 A6_NETWORK；它同样是「控制面整体不可用」。
+    'A6_NETWORK', 'A6_PROXY', 'A6_PROXY_TIMEOUT',
+  ]);
+
+  /** 这次失败是否说明「控制面整体不可用」（而不是「某条记录清不掉」）。 */
+  function controlUnusableError(error) {
+    const code = String(error?.code || '').toUpperCase();
+    if (!code) {
+      // a6.js 之外抛出的普通 Error：按 message 兜底判断。
+      return /无效 JSON|响应过大|网络失败|fetch failed|无法确定受管令牌|没有 .* 的控制台凭据/.test(String(error?.message || ''));
+    }
+    if (UNUSABLE_CONTROL_CODES.has(code)) return true;
+    if (isConnectFailure(code)) return true;
+    if (code.startsWith('A6_PROXY')) return true;
+    if (code === 'A6_HTTP') return Number(error?.status || 0) >= 500;
+    return false;
   }
 
   /** 记一次控制面失败；首次失败记时间，之后一直累计（连续失败才算熔断）。 */
@@ -658,11 +688,12 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
 
   async function ensurePlatform(provider) {
     const site = resolveSite(provider);
+    const account = site.ok ? JSON.stringify([site.controlBase, String(site.userId)]) : '';
     try {
       if (!site.ok) throw new Error(site.reason);
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(12000)]);
       const token = await resolveToken(site, provider, { signal });
-      if (!token?.tokenId) throw new Error('无法确定受管令牌');
+      if (!token?.tokenId) throw new A6Error('无法确定受管令牌', { code: 'A6_TOKEN_UNRESOLVED' });
       const tokenId = Number(token.tokenId);
       const key = JSON.stringify([site.controlBase, String(site.userId), tokenId]);
       if (sweptTokens.has(key)) { sweepFailures.delete(provider); return; }
@@ -688,18 +719,48 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
       }
       await sweeps.get(key);
       sweepFailures.delete(provider);
-    } catch {
+      if (account) noteControlOk(account);
+    } catch (error) {
       sweepFailures.add(provider);
       retrySweeps();
-      // 清理固定商家本身要打控制面。站整体挂掉时这一步必然失败，
-      // 但「清不掉」不等于「这轮请求不能发」——把那轮的固定商家留给平台默认路由处理即可。
-      // 只有控制面还活着（清不掉是别的原因）时才继续拦，避免带着残留 pin 跑错商家。
-      // 控制面还活着（清不掉是别的原因）时才继续拦，避免带着残留 pin 跑错商家。
-      if (!controlDeadFor(provider)) {
-        throw new A6Error('平台默认路由待恢复：尚未确认该令牌全部模型已解除固定商家', { code: 'A6_ROUTE_NOT_READY' });
+      /**
+       * 关键修正（0.11.6）：以前只有「控制面连不上」才熔断，「控制面回了不能用」
+       * （A6_BAD_JSON 等）不计数，于是每次都走到下面那句 throw，整轮对话永久失败。
+       * 现在两类都记失败，让熔断按 controlUnavailableMs 正常生效。
+       */
+      const unusable = !site.ok ? false : controlUnusableError(error);
+      if (account && unusable) {
+        noteControlFailure(account);
+        boundedSet(controlBlockedUntil, account, Date.now() + Math.min(15000, Math.max(1000, Number(cfg.controlUnavailableMs) || 15000)));
       }
-      store.logEvent({ type: 'control-degraded', provider, model: '', reason: '清理固定商家失败，控制面不可用，放行平台默认路由' });
-      return;
+      const diagnosis = diagnoseControlFailure(error, {
+        controlBase: site.ok ? site.controlBase : '', proxyUrl: cfg.proxyUrl, connectionMode: cfg.connectionMode,
+      });
+      store.logEvent({
+        type: unusable ? 'control-unusable' : 'control-sweep-failed',
+        provider,
+        account,
+        code: String(error?.code || ''),
+        status: Number(error?.status || 0),
+        ...compactDiagnosis(diagnosis),
+      });
+      /**
+       * 控制面整体不可用 → 这一轮不拦，直接把手放开交给平台默认路由，
+       * 让对话继续跑；真正发不出去时数据面会带着诊断报错（那才是用户该看到的信息）。
+       * 判断「不可用」用 error 本身的类型，而不是事后回看熔断计时器——
+       * 后者在首次失败时必然还没到期，会把第一轮请求白杀掉。
+       */
+      if (unusable) {
+        store.logEvent({
+          type: 'control-degraded', provider, model: '',
+          reason: `${diagnosis.title}；本轮放行平台默认路由`, hint: diagnosis.solution,
+        });
+        return;
+      }
+      // 控制面是活的，只是这次清账没清干净：拦下来，但把原因和改法一起交出去。
+      throw new A6Error('平台默认路由待恢复：尚未确认该令牌全部模型已解除固定商家', {
+        code: 'A6_ROUTE_NOT_READY', diagnosis,
+      });
     }
   }
 
@@ -1297,9 +1358,22 @@ export function createSwitcher({ cfg, store, resolver, log, routing = () => ({ s
         noteControlFailure(lastAccount);
       }
       const dead = lastAccount ? controlUnavailable(lastAccount) : false;
+      const diagnosis = diagnoseControlFailure(error, {
+        controlBase: lastAccount ? JSON.parse(lastAccount)[0] : '', proxyUrl: cfg.proxyUrl, connectionMode: cfg.connectionMode,
+      });
+      store.logEvent({
+        type: dead ? 'control-unusable' : 'control-switch-failed',
+        code: String(error?.code || ''),
+        ...compactDiagnosis(diagnosis),
+      });
+      /**
+       * 只有「已熔断」才短路成 unavailable（不再试备用路由）。
+       * controlUnavailableMs=0 表示用户主动关掉熔断：此时只冷却、不短路，
+       * 配置的语义优先于插件自己的判断。
+       */
       return dead
-        ? { ok: false, reason: '控制面连续无响应，已降级到平台默认路由', unavailable: true }
-        : { ok: false, reason: '控制面切换失败' };
+        ? { ok: false, reason: `控制面连续无响应，已降级到平台默认路由（${diagnosis.title}）`, unavailable: true, diagnosis }
+        : { ok: false, reason: `控制面切换失败：${diagnosis.title}`, diagnosis };
     });
     const id = Symbol();
     inflight.set(id, task);

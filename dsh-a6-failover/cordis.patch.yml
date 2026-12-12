@@ -3,6 +3,12 @@
 # 插一行就够：id 固定为 a6-failover，config 见 README。
 # name 必须是**裸包名**——浏览器半侧（设置页）只挂在说明符恰为包名的那一行上，
 # 写成文件路径的话设置页不会出现（宿主半侧照常工作）。
+#
+# defaultControlBase 必须是**控制台后端所在的主机**，不是站点首页。
+# 各部署不一样：有的站点把控制台放在 api.<域名>，有的就在主域名上。
+# 判断方法：浏览器打开 <该地址>/api/status，能返回 JSON（含 data 字段）才是控制台；
+# 返回 HTML 说明填错了，插件会报 A6_BAD_JSON（0.11.6 起会连同判断方法一起提示）。
+# 本机若需代理才能访问该主机，再填 proxyUrl（只作用于控制面，不影响模型请求）。
 - insert:
     - id: a6-failover
       name: dsh-a6-failover
@@ -10,3 +16,5 @@
         enabled: true
         providerPattern: '^a6api'
         defaultControlBase: https://a6api.vip
+        proxyUrl: ''
+        connectionMode: direct-first

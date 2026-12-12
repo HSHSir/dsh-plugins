@@ -1,625 +1,323 @@
-## 0.11.5 安装脚本：先装后清，卸载不再误伤
+## 0.11.6 控制面「回了不能用」也降级；失败一律带原因与解法
 
 ### 故障
-0.11.4 把安装/卸载改走 `dsh plugin` 后，脚本仍先把旧痕迹清干净再调用 CLI。在「0.11.3 脚本装出来的」profile 上两条路径都踩坑：
+两段现场，隔了两周才定位：
 
-- `--uninstall`：先删掉 `file:../../plugins/dsh-a6-failover` 依赖，随后 `pnpm remove` 对不存在的依赖报 `ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS`（exit 1）。脚本把这个失败归因成「桌面版 profile 被应用独占」，并跳过 `dropSelected`，留下「`bundles` 里还选着、依赖和 `node_modules` 链接都没了」的状态，重启时 `skipping profile bundle ... cannot resolve`。
-- 安装：`dsh plugin add` 失败（应用运行时会被独占）后直接 `return`，而此时依赖、链接、patch 段已被删除，插件从能用变不能用，且没有回滚。
+1. **`A6_ROUTE_NOT_READY` 卡死**。插件默认控制面是 apex `https://a6api.vip`。该域名 2026-12-11 起只返回一个 817 字节的静态注入页（脚本源 `gn{月日}.tx22.xn--…net` / `.jumpcdn.net`），`listPins` 拿到 `200 + HTML` → `A6_BAD_JSON`。但 `ensurePlatform` 的 catch 只判 `controlDeadFor()`，而后者只认 `noteControlFailure()` 记的账——`A6_BAD_JSON` 从不记账。结果熔断永不触发，每一轮对话都被判死，且不会像站点真挂那样降级。
+2. **`STREAM_FAILURE` 看不出所以然**。换好控制面后模型请求仍然全灭：provider `baseURL` 是 `api.a6api.vip`，本机 DNS 把它稳定解析到 `31.13.84.34` / `157.240.7.8` 等不可达地址，TCP 443 全超时。插件里的 `proxyUrl` 只作用于控制面（`a6Request`），模型流走 DSH 自己的 `runtime.stream`，不走插件。`stream-guard` 又把这些错误码折叠成 `STREAM_FAILURE`，`events.jsonl` 里 68 条一模一样，`fails` 从 66 滚到 68，看不出是「连不上」。
 
 ### 根因
-`main()` 里 `cleanLegacy()` 排在 `dsh plugin` 之前，失败路径不回滚；`dropSelected()` 只在 `dsh plugin remove` 成功时执行。依赖被手删后 CLI 必然失败，于是永远走不到 `dropSelected`。
+- 「控制面连不上」有熔断兜底，「控制面连上了但回的不能用」没有。后者才是域名被停/被劫持时的典型表现。
+- 错误码白名单只服务于「不要把上游原文泄进日志」，却把定位信息一起丢掉了。
 
 ### 修法
-1. 顺序反转：`planInstall()` = 先 `plugin-add` 再清手工段；`planUninstall()` = 先 `plugin-remove`（或跳过）再清理。任何一步失败立即停手、不改文件，并以 exit 1 退出。
-2. 卸载前读 `dependencies`：依赖已不在就跳过 pnpm（它对缺失依赖必失败），直接改组合包选择；提示不再误报「应用独占」。
-3. 删掉 `ensureSelected()`：`dsh plugin` 的 `reconcile()` 本来就会把新依赖里的组合包写进 `dsh.profile.bundles`（实测确认），脚本再手写只会绕过文件锁与原子写。`dropSelected()` 只保留作卸载兜底，并改成备份 + 临时文件改名。
-4. 清理拆成两件事：手工 patch 段（安装/卸载/`--clean` 都清）、指向旧副本的悬空链接（只在卸载后清）。不再手改 `dependencies`，安装路径也不动 `node_modules` 链接。
-5. `removeLegacyBlock()` 只吞缩进更深的子行，同级条目保留；`- insert:` 空壳一并清掉；纯空白行归一。
-6. `--purge` 前扫其他 profile，还有谁依赖 `$DSH_HOME/plugins/dsh-a6-failover` 就拒绝并点名。
-7. `quoteArg()` 遇双引号直接报错，不再输出 cmd 下无效的 `\"`。
+1. 新增 `lib/diagnose.js`：把控制面与数据面的错误翻译成 `{ title, cause, solution, severity }`，覆盖 `A6_BAD_JSON` / `A6_NETWORK` / `A6_PROXY*` / `A6_HTTP 401|403|404|429` / `A6_REJECTED` / `A6_BAD_PINS` / `A6_TOKEN_UNRESOLVED`，以及数据面的连接失败、鉴权、额度、模型名不存在。纯函数，无网络无 IO。
+2. `switcher.js` 新增 `controlUnusableError()`：把「连不上」和「回了不能用」归成一类，统一进 `noteControlFailure` + 冷却；`ensurePlatform` 遇到这类错误**本轮放行平台默认路由**，不再抛 `A6_ROUTE_NOT_READY` 判死整轮。「商家的固定记录清不干净」仍拦下（那是站点状态问题，不是控制面挂了）。
+3. 放行时记 `control-unusable` / `control-degraded` 事件，带 `code` / `severity` / `title` / `hint`。
+4. `stream-guard.js`：`safeFailureCode` 放行连接类错误码（不含用户内容，可安全透出）；终结失败时用 `diagnoseStreamFailure` 补齐 message，必要时给「已尝试 N 次、换过 M 家」的兜底说明。
+5. `index.js`：`A6_ROUTE_NOT_READY` 的终结块改用诊断文案；`guardedStream` 传入 `resolveBaseURL`，诊断里能写出到底哪个 URL 连不上。
+6. `status.js` + `client.js`：status 返回 `lastDiagnosis`，设置页顶部新增诊断卡（红=需处理 / 中性=提示），显示原因、解法、发生时间。
 
 ### 验证
-隔离 `DSH_HOME` 实测四条路径：安装（依赖变 `link:`、`bundles` 自动登记、手工段删除且其他行保留）、卸载（依赖与选择一起清空）、残留场景（依赖已删 + `bundles` 仍在 → 跳过 pnpm、清掉选择、exit 0）、失败场景（`add` 必失败时 patch 文件哈希不变、exit 1）。真实 desktop patch 只读验算 23363 → 22922 字节。
-
-`npm test` 新增 `scripts/install-test.mjs`（10 项顺序与清理回归）；全套 51 个测试条目、自测 170 项通过，`check-encoding --strict` 干净。
+- 新增 `scripts/diagnose-test.mjs`（15 项）：错误码→文案映射、`deepCode` 穿透 fetch 的 `cause`、文案必须含 `/api/status` 或 `curl` 探针。
+- 新增 `scripts/control-unusable-test.mjs`（5 项）：HTML 控制面连续三轮都放行、`A6_NETWORK` 同样放行、控制面正常时无诊断事件、清不干净仍拦下。
+- 新增 `scripts/stream-diagnosis-test.mjs`（2 项）：`UND_ERR_CONNECT_TIMEOUT` 不再被折叠、message 含验证命令。
+- 全量 `node --test` **73/73**；`self-test` **170/170**。
+- 运行时副本（desktop / web profile）已同步并实测：模拟 HTML 控制面连打三轮均 `released(平台默认路由)`，事件里出现 `control-unusable / A6_BAD_JSON / a6api.vip 返回的不是控制台接口数据`。
 
 ### 发布
-GitHub tag `v0.11.5`，CI 在 tag 推送时打包 `dsh-a6-failover-0.11.5.tgz` 附到 release。
+版本 0.11.6。旧副本备份为 `dsh-a6-failover.bak-0.11.5-20261212`。
+## 0.11.5 瀹夎鑴氭湰锛氬厛瑁呭悗娓咃紝鍗歌浇涓嶅啀璇激
 
-## 0.11.4 安装与卸载改走标准组合包通道
+### 鏁呴殰
+0.11.4 鎶婂畨瑁?鍗歌浇鏀硅蛋 `dsh plugin` 鍚庯紝鑴氭湰浠嶅厛鎶婃棫鐥曡抗娓呭共鍑€鍐嶈皟鐢?CLI銆傚湪銆?.11.3 鑴氭湰瑁呭嚭鏉ョ殑銆峱rofile 涓婁袱鏉¤矾寰勯兘韪╁潙锛?
+- `--uninstall`锛氬厛鍒犳帀 `file:../../plugins/dsh-a6-failover` 渚濊禆锛岄殢鍚?`pnpm remove` 瀵逛笉瀛樺湪鐨勪緷璧栨姤 `ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS`锛坋xit 1锛夈€傝剼鏈妸杩欎釜澶辫触褰掑洜鎴愩€屾闈㈢増 profile 琚簲鐢ㄧ嫭鍗犮€嶏紝骞惰烦杩?`dropSelected`锛岀暀涓嬨€宍bundles` 閲岃繕閫夌潃銆佷緷璧栧拰 `node_modules` 閾炬帴閮芥病浜嗐€嶇殑鐘舵€侊紝閲嶅惎鏃?`skipping profile bundle ... cannot resolve`銆?- 瀹夎锛歚dsh plugin add` 澶辫触锛堝簲鐢ㄨ繍琛屾椂浼氳鐙崰锛夊悗鐩存帴 `return`锛岃€屾鏃朵緷璧栥€侀摼鎺ャ€乸atch 娈靛凡琚垹闄わ紝鎻掍欢浠庤兘鐢ㄥ彉涓嶈兘鐢紝涓旀病鏈夊洖婊氥€?
+### 鏍瑰洜
+`main()` 閲?`cleanLegacy()` 鎺掑湪 `dsh plugin` 涔嬪墠锛屽け璐ヨ矾寰勪笉鍥炴粴锛沗dropSelected()` 鍙湪 `dsh plugin remove` 鎴愬姛鏃舵墽琛屻€備緷璧栬鎵嬪垹鍚?CLI 蹇呯劧澶辫触锛屼簬鏄案杩滆蛋涓嶅埌 `dropSelected`銆?
+### 淇硶
+1. 椤哄簭鍙嶈浆锛歚planInstall()` = 鍏?`plugin-add` 鍐嶆竻鎵嬪伐娈碉紱`planUninstall()` = 鍏?`plugin-remove`锛堟垨璺宠繃锛夊啀娓呯悊銆備换浣曚竴姝ュけ璐ョ珛鍗冲仠鎵嬨€佷笉鏀规枃浠讹紝骞朵互 exit 1 閫€鍑恒€?2. 鍗歌浇鍓嶈 `dependencies`锛氫緷璧栧凡涓嶅湪灏辫烦杩?pnpm锛堝畠瀵圭己澶变緷璧栧繀澶辫触锛夛紝鐩存帴鏀圭粍鍚堝寘閫夋嫨锛涙彁绀轰笉鍐嶈鎶ャ€屽簲鐢ㄧ嫭鍗犮€嶃€?3. 鍒犳帀 `ensureSelected()`锛歚dsh plugin` 鐨?`reconcile()` 鏈潵灏变細鎶婃柊渚濊禆閲岀殑缁勫悎鍖呭啓杩?`dsh.profile.bundles`锛堝疄娴嬬‘璁わ級锛岃剼鏈啀鎵嬪啓鍙細缁曡繃鏂囦欢閿佷笌鍘熷瓙鍐欍€俙dropSelected()` 鍙繚鐣欎綔鍗歌浇鍏滃簳锛屽苟鏀规垚澶囦唤 + 涓存椂鏂囦欢鏀瑰悕銆?4. 娓呯悊鎷嗘垚涓や欢浜嬶細鎵嬪伐 patch 娈碉紙瀹夎/鍗歌浇/`--clean` 閮芥竻锛夈€佹寚鍚戞棫鍓湰鐨勬偓绌洪摼鎺ワ紙鍙湪鍗歌浇鍚庢竻锛夈€備笉鍐嶆墜鏀?`dependencies`锛屽畨瑁呰矾寰勪篃涓嶅姩 `node_modules` 閾炬帴銆?5. `removeLegacyBlock()` 鍙悶缂╄繘鏇存繁鐨勫瓙琛岋紝鍚岀骇鏉＄洰淇濈暀锛沗- insert:` 绌哄３涓€骞舵竻鎺夛紱绾┖鐧借褰掍竴銆?6. `--purge` 鍓嶆壂鍏朵粬 profile锛岃繕鏈夎皝渚濊禆 `$DSH_HOME/plugins/dsh-a6-failover` 灏辨嫆缁濆苟鐐瑰悕銆?7. `quoteArg()` 閬囧弻寮曞彿鐩存帴鎶ラ敊锛屼笉鍐嶈緭鍑?cmd 涓嬫棤鏁堢殑 `\"`銆?
+### 楠岃瘉
+闅旂 `DSH_HOME` 瀹炴祴鍥涙潯璺緞锛氬畨瑁咃紙渚濊禆鍙?`link:`銆乣bundles` 鑷姩鐧昏銆佹墜宸ユ鍒犻櫎涓斿叾浠栬淇濈暀锛夈€佸嵏杞斤紙渚濊禆涓庨€夋嫨涓€璧锋竻绌猴級銆佹畫鐣欏満鏅紙渚濊禆宸插垹 + `bundles` 浠嶅湪 鈫?璺宠繃 pnpm銆佹竻鎺夐€夋嫨銆乪xit 0锛夈€佸け璐ュ満鏅紙`add` 蹇呭け璐ユ椂 patch 鏂囦欢鍝堝笇涓嶅彉銆乪xit 1锛夈€傜湡瀹?desktop patch 鍙楠岀畻 23363 鈫?22922 瀛楄妭銆?
+`npm test` 鏂板 `scripts/install-test.mjs`锛?0 椤归『搴忎笌娓呯悊鍥炲綊锛夛紱鍏ㄥ 51 涓祴璇曟潯鐩€佽嚜娴?170 椤归€氳繃锛宍check-encoding --strict` 骞插噣銆?
+### 鍙戝竷
+GitHub tag `v0.11.5`锛孋I 鍦?tag 鎺ㄩ€佹椂鎵撳寘 `dsh-a6-failover-0.11.5.tgz` 闄勫埌 release銆?
+## 0.11.4 瀹夎涓庡嵏杞芥敼璧版爣鍑嗙粍鍚堝寘閫氶亾
 
-### 故障
-插件页点「卸载」报「其他配置仍在使用这个组合包的组件，请先停用它们」，完全退出重启也卸不掉。
+### 鏁呴殰
+鎻掍欢椤电偣銆屽嵏杞姐€嶆姤銆屽叾浠栭厤缃粛鍦ㄤ娇鐢ㄨ繖涓粍鍚堝寘鐨勭粍浠讹紝璇峰厛鍋滅敤瀹冧滑銆嶏紝瀹屽叏閫€鍑洪噸鍚篃鍗镐笉鎺夈€?
+### 鏍瑰洜
+`scripts/install.mjs` 寰€ `<profile>/cordis.patch.yml` 杩藉姞浜嗕竴娈电敤鎴峰眰琛ヤ竵 `- insert: { id: a6-failover, name: dsh-a6-failover, ... }`銆傝繖娈佃鐙珛浜庣粍鍚堝寘锛坆undle锛夌殑鐢熷懡鍛ㄦ湡锛氱粍鍚堝寘鍋滅敤鍚庡畠浠嶅湪 loader 閲屾椿璺冿紝plugin-manager 鐨?`removeBundle` 鍥犳鎸夈€岃浠嶅湪浣跨敤銆嶆嫆缁濆嵏杞斤紙閿欒鐮?`bundle-in-use`锛夈€?
+### 淇硶
+1. `install.mjs` 涓嶅啀鍐?profile 琛ヤ竵銆傚畨瑁呮敼涓鸿皟鐢?`dsh plugin --profile <p> add <鐩綍>`锛堟病鏈?dsh 鏃舵彁绀鸿蛋鎻掍欢椤点€屾坊鍔犳彃浠躲€嶏級锛屽苟琛?`dsh.profile.bundles`锛?2. `--uninstall` 璧版爣鍑嗗嵏杞斤紱鏂板 `--clean`锛堝彧娓呮棫閬楃暀锛変笌 `--purge`锛堣繛 `$DSH_HOME/plugins` 閲岀殑鏃у壇鏈竴璧峰垹锛夛紱
+3. 涓嶅啀鎶婅繍琛屾椂浠ｇ爜鎷峰埌 `$DSH_HOME/plugins`锛岄伩鍏嶃€岃涓や唤銆侀噸鍚姞杞芥棫鍓湰銆嶏紱
+4. `INSTALL.txt` 涓?README 瀹夎娈垫敼涓恒€屾彃浠堕〉/甯傚満瀹夎 + 鎻掍欢椤靛嵏杞姐€嶃€?
+### 鍙戝竷
+GitHub tag `v0.11.4`锛孋I锛坄.github/workflows/release.yml`锛夊湪 tag 鎺ㄩ€佹椂鑷姩 `npm pack` 骞舵妸 `dsh-a6-failover-0.11.4.tgz` 闄勫埌 release銆俷pm 灏氭湭鍙戝竷锛屽彂甯冨悗鏈妭鍐嶈ˉ銆?
+### 楠岃瘉
+`npm test` 170 椤归€氳繃 / 0 澶辫触锛沗scripts/check-encoding.mjs --strict` 鏃犻棶棰樸€?
+## 0.11.3 鍗＄墖涓庤兌鍥婁粛涓嶄竴鑷达細鍗＄墖鐢ㄩ敊浜嗗垎瀛?
+### 鏁呴殰
+0.11.2 涔嬪悗瀹樼綉浠蜂袱杈逛竴鑷翠簡锛屼絾**鍟嗗浠?*杩樻槸涓ゅ锛?鍗＄墖 `楼0.007 / 15%`锛岃兌鍥?`楼0.0005 / 1.8%`銆?
+### 鏍瑰洜锛氬悓涓€寮犲崱閲屼袱涓崟浣嶇浉闄?鍗＄墖銆屾垚鏈?鐧句竾銆嶈鐨勬槸 `cnyPerMillion`锛坄pricing.js` 鐨勬棫娣峰悎浠凤紝姹囩巼鍐欐 7.2锛夛紝
+鑰屻€屽畼缃戠湡瀹炰环銆嶈鐨勬槸鏍″噯鍏紡锛堟眹鐜?6.6706锛夈€傛嬁涓や釜涓嶅悓鍗曚綅鐩搁櫎锛屾瘮鐜囪嚜鐒跺け鐪熴€?
+瀹炴祴鏌愭笭閬擄細`cnyPerMillion = 0.3559` vs `merchantRealCnyPerMillion = 0.0271`锛?*宸?13.1 鍊?*銆?
+鍙︽湁涓€涓殣钘忕己闄凤細`currencyFx` 鏄?0.11.1 鎵嶅姞杩涘€欓€夌殑锛屾棭鏈熺紦瀛樼殑鍊欓€夋病鏈夎繖涓瓧娈碉紝
+鍙兘閫€鍥炲弬鑰冩眹鐜団€斺€旈偅涓€煎彲鑳戒笉鏄綋鍓嶇殑銆?
+### 淇硶
+1. 鍗＄墖銆屾垚鏈?鐧句竾銆嶆敼鐢?`merchantRealCnyPerMillion`锛堜笌瀹樼綉鍚屼竴鏉″叕寮忋€佸悓涓€涓眹鐜囷級
+2. `withCalibratedPrice(candidate, fallbackFx)` 鏂板鍏滃簳姹囩巼鍙傛暟锛?   `strategyStatus()` 鐢?`anyFxOf(snap)` 浠庢暣浠界紦瀛橀噷鎹炰竴涓綋鍓嶆眹鐜?   锛堢珯鐐瑰鍚屼竴娆″搷搴旈噷鎵€鏈?listing 鐢ㄥ悓涓€姹囩巼锛屾墍浠ラ殢渚垮摢瀹剁殑閮藉锛?3. 鐣岄潰鎶?`effectiveFx` 鏄剧ず鍦ㄦ偓鍋滈噷鈥斺€旀眹鐜囨槸涔樻暟锛屼笉鍐欏嚭鏉ョ敤鎴锋病娉曟牳瀵?
+### 椤哄甫纭锛氬崱鐗囨樉绀恒€岀涓€鍊欓€夈€嶏紝鑳跺泭鏄剧ず銆屽疄闄呭湪璺戠殑閭ｅ銆?杩欐槸璁捐濡傛锛屼笉鏄?bug锛?- 鏈?`lastSwitch` 璁板綍鏃跺崱鐗囨樉绀?*瀹為檯鍦ㄨ窇鐨勯偅瀹?*锛堝拰鑳跺泭涓€鑷达級
+- 閲嶅惎鍚庯紙骞冲彴榛樿銆佹病鏈?pin锛夋樉绀?*鍊欓€夎〃绗竴鍚?*骞舵爣 `路 鍙傝€僠
 
-### 根因
-`scripts/install.mjs` 往 `<profile>/cordis.patch.yml` 追加了一段用户层补丁 `- insert: { id: a6-failover, name: dsh-a6-failover, ... }`。这段行独立于组合包（bundle）的生命周期：组合包停用后它仍在 loader 里活跃，plugin-manager 的 `removeBundle` 因此按「行仍在使用」拒绝卸载（错误码 `bundle-in-use`）。
+瀹炴祴涓よ竟鍙栧埌鍚屼竴瀹讹紙ch=7560锛岃緭鍏ヤ环鍚屼负 1765锛夋椂锛屾暟瀛楀畬鍏ㄤ竴鑷淬€?
+### 楠岃瘉
+- 鏂板 `scripts/basis-test.mjs` **5 椤?*锛堝悓鍙ｅ緞銆佹眹鐜囧厹搴曘€侀敋鐐瑰洖褰掞級
+- 鍏ㄥ `node --test` **82/82**銆乣self-test` **170/170**
+- 鍐峰惎鍔ㄥ疄娴嬶細5 鏉¤矾鐢辩殑 `effectiveFx` 鍏ㄩ儴鍙栧埌 6.6706锛屼笉鍐嶆湁 `undefined`
 
-### 修法
-1. `install.mjs` 不再写 profile 补丁。安装改为调用 `dsh plugin --profile <p> add <目录>`（没有 dsh 时提示走插件页「添加插件」），并补 `dsh.profile.bundles`；
-2. `--uninstall` 走标准卸载；新增 `--clean`（只清旧遗留）与 `--purge`（连 `$DSH_HOME/plugins` 里的旧副本一起删）；
-3. 不再把运行时代码拷到 `$DSH_HOME/plugins`，避免「装两份、重启加载旧副本」；
-4. `INSTALL.txt` 与 README 安装段改为「插件页/市场安装 + 插件页卸载」。
+## 0.11.2 璁剧疆椤典笌鑳跺泭瀵逛笉涓婏細缁熶竴涓夊鍙ｅ緞
 
-### 发布
-GitHub tag `v0.11.4`，CI（`.github/workflows/release.yml`）在 tag 推送时自动 `npm pack` 并把 `dsh-a6-failover-0.11.4.tgz` 附到 release。npm 尚未发布，发布后本节再补。
-
-### 验证
-`npm test` 170 项通过 / 0 失败；`scripts/check-encoding.mjs --strict` 无问题。
-
-## 0.11.3 卡片与胶囊仍不一致：卡片用错了分子
-
-### 故障
-0.11.2 之后官网价两边一致了，但**商家价**还是两套：
-卡片 `¥0.007 / 15%`，胶囊 `¥0.0005 / 1.8%`。
-
-### 根因：同一张卡里两个单位相除
-卡片「成本/百万」读的是 `cnyPerMillion`（`pricing.js` 的旧混合价，汇率写死 7.2），
-而「官网真实价」读的是校准公式（汇率 6.6706）。拿两个不同单位相除，比率自然失真。
-
-实测某渠道：`cnyPerMillion = 0.3559` vs `merchantRealCnyPerMillion = 0.0271`，**差 13.1 倍**。
-
-另有一个隐藏缺陷：`currencyFx` 是 0.11.1 才加进候选的，早期缓存的候选没有这个字段，
-只能退回参考汇率——那个值可能不是当前的。
-
-### 修法
-1. 卡片「成本/百万」改用 `merchantRealCnyPerMillion`（与官网同一条公式、同一个汇率）
-2. `withCalibratedPrice(candidate, fallbackFx)` 新增兜底汇率参数；
-   `strategyStatus()` 用 `anyFxOf(snap)` 从整份缓存里捞一个当前汇率
-   （站点对同一次响应里所有 listing 用同一汇率，所以随便哪家的都对）
-3. 界面把 `effectiveFx` 显示在悬停里——汇率是乘数，不写出来用户没法核对
-
-### 顺带确认：卡片显示「第一候选」，胶囊显示「实际在跑的那家」
-这是设计如此，不是 bug：
-- 有 `lastSwitch` 记录时卡片显示**实际在跑的那家**（和胶囊一致）
-- 重启后（平台默认、没有 pin）显示**候选表第一名**并标 `· 参考`
-
-实测两边取到同一家（ch=7560，输入价同为 1765）时，数字完全一致。
-
-### 验证
-- 新增 `scripts/basis-test.mjs` **5 项**（同口径、汇率兜底、锚点回归）
-- 全套 `node --test` **82/82**、`self-test` **170/170**
-- 冷启动实测：5 条路由的 `effectiveFx` 全部取到 6.6706，不再有 `undefined`
-
-## 0.11.2 设置页与胶囊对不上：统一三处口径
-
-### 故障
-设置页卡片显示 `¥0.049 / 96%`，胶囊却显示 `¥0.013/M · 官网 0.6%`。同一个模型两个价。
-
-### 三处差异（全部实测定位）
-拿同一条真实日志（ch=7560，1765/35/7060 micros）逐项对账：
-
-| 项 | 胶囊（改造前） | 卡片 | 影响 |
+### 鏁呴殰
+璁剧疆椤靛崱鐗囨樉绀?`楼0.049 / 96%`锛岃兌鍥婂嵈鏄剧ず `楼0.013/M 路 瀹樼綉 0.6%`銆傚悓涓€涓ā鍨嬩袱涓环銆?
+### 涓夊宸紓锛堝叏閮ㄥ疄娴嬪畾浣嶏級
+鎷垮悓涓€鏉＄湡瀹炴棩蹇楋紙ch=7560锛?765/35/7060 micros锛夐€愰」瀵硅处锛?
+| 椤?| 鑳跺泭锛堟敼閫犲墠锛?| 鍗＄墖 | 褰卞搷 |
 |---|---|---|---|
-| **汇率** | `usd_exchange_rate` = 7.3（充值口径） | `realtime_ratio_exchange_rate` = 6.6706（计价口径） | 差 9.4% |
-| **计价口径** | 纯输入价 `1765/1e6×7.3` | 混合价（命中 99% 缓存后） | 差 **26.8 倍** |
-| **校准系数** | 没乘 | 乘 0.598 | 差 1.67 倍 |
+| **姹囩巼** | `usd_exchange_rate` = 7.3锛堝厖鍊煎彛寰勶級 | `realtime_ratio_exchange_rate` = 6.6706锛堣浠峰彛寰勶級 | 宸?9.4% |
+| **璁′环鍙ｅ緞** | 绾緭鍏ヤ环 `1765/1e6脳7.3` | 娣峰悎浠凤紙鍛戒腑 99% 缂撳瓨鍚庯級 | 宸?**26.8 鍊?* |
+| **鏍″噯绯绘暟** | 娌′箻 | 涔?0.598 | 宸?1.67 鍊?|
 
-### 修法
-1. **汇率**：`ledger.normalize()` 优先用日志自带的 `channel_ratio_snapshot.exchange_rate`（6.6706），
-   没有才退回 `usdExchangeRate`。7.3 是充值口径，不是计价口径。
-2. **口径**：新增 `blendPerMillion()`，按标准配比（命中 99.17% / 输出 0.321%）把三档单价
-   压成「每百万输入 token 的综合花费」。`settledFor()` 的 `cnyPerMillion` 改为混合价，
-   纯输入价保留在 `inputCnyPerMillion`。
-3. **校准**：`pricePayload()` 在退回账单层官网价时乘 `OFFICIAL_DISCOUNT`；
-   有路由层校准值时优先用它。
-
-### 结果
-同一条日志，两处算出完全相同的数：
-
+### 淇硶
+1. **姹囩巼**锛歚ledger.normalize()` 浼樺厛鐢ㄦ棩蹇楄嚜甯︾殑 `channel_ratio_snapshot.exchange_rate`锛?.6706锛夛紝
+   娌℃湁鎵嶉€€鍥?`usdExchangeRate`銆?.3 鏄厖鍊煎彛寰勶紝涓嶆槸璁′环鍙ｅ緞銆?2. **鍙ｅ緞**锛氭柊澧?`blendPerMillion()`锛屾寜鏍囧噯閰嶆瘮锛堝懡涓?99.17% / 杈撳嚭 0.321%锛夋妸涓夋。鍗曚环
+   鍘嬫垚銆屾瘡鐧句竾杈撳叆 token 鐨勭患鍚堣姳璐广€嶃€俙settledFor()` 鐨?`cnyPerMillion` 鏀逛负娣峰悎浠凤紝
+   绾緭鍏ヤ环淇濈暀鍦?`inputCnyPerMillion`銆?3. **鏍″噯**锛歚pricePayload()` 鍦ㄩ€€鍥炶处鍗曞眰瀹樼綉浠锋椂涔?`OFFICIAL_DISCOUNT`锛?   鏈夎矾鐢卞眰鏍″噯鍊兼椂浼樺厛鐢ㄥ畠銆?
+### 缁撴灉
+鍚屼竴鏉℃棩蹇楋紝涓ゅ绠楀嚭瀹屽叏鐩稿悓鐨勬暟锛?
 ```
-胶囊  官网真实价 ¥0.049109   商家 ¥0.000547   比率 1.11%
-卡片  官网真实价 ¥0.049109   商家 ¥0.000547   比率 1.11%
-相对差 0.000%
+鑳跺泭  瀹樼綉鐪熷疄浠?楼0.049109   鍟嗗 楼0.000547   姣旂巼 1.11%
+鍗＄墖  瀹樼綉鐪熷疄浠?楼0.049109   鍟嗗 楼0.000547   姣旂巼 1.11%
+鐩稿宸?0.000%
 ```
 
-### 悬停文案
-`输入 ¥x` → `综合 ¥x（命中 99% 缓存后）` + 明细「纯输入 / 输出 / 缓存读」，
-官网价标注「已按 DS 账单校准」，别再让人以为那是输入单价。
+### 鎮仠鏂囨
+`杈撳叆 楼x` 鈫?`缁煎悎 楼x锛堝懡涓?99% 缂撳瓨鍚庯級` + 鏄庣粏銆岀函杈撳叆 / 杈撳嚭 / 缂撳瓨璇汇€嶏紝
+瀹樼綉浠锋爣娉ㄣ€屽凡鎸?DS 璐﹀崟鏍″噯銆嶏紝鍒啀璁╀汉浠ヤ负閭ｆ槸杈撳叆鍗曚环銆?
+### 楠岃瘉
+- `ledger-test` 琛ヤ簡娣峰悎浠蜂笌蹇収姹囩巼鐨勬柇瑷€锛?/9锛?- 鍏ㄥ `node --test` **77/77**銆乣self-test` **170/170**
 
-### 验证
-- `ledger-test` 补了混合价与快照汇率的断言（9/9）
-- 全套 `node --test` **77/77**、`self-test` **170/170**
+## 0.11.1 淇锛氶噸鍚悗浠嶆樉绀烘棫瀹樼綉浠?
+### 鏁呴殰
+0.11.0 瑁呬簡銆侀噸鍚簡锛屽崱鐗囦粛鐒舵樉绀?楼0.378 / 楼0.189 / 楼1.476 鈥斺€?鍏ㄦ槸鏃у叕寮忕殑鍊笺€?
+### 鏍瑰洜锛氱紦瀛橀噷瀛樼潃銆岀畻濂界殑浠锋牸銆?`state.json` 鐨勫€欓€夌紦瀛橀噷鎸佷箙鍖栦簡 `officialCnyPerMillion`锛堟棫鍏紡缁撴灉锛夛紝
+鑰屽睍绀鸿矾寰?`previewCandidateOf()` **鐩存帴璇荤紦瀛樸€佷笉閲嶇畻**銆?浠ｇ爜鎹簡锛岀鐩樹笂閭ｄ唤鏃ф暟瀛楄繕鍦紝鐣岄潰鐓ц涓嶈銆?
+鎺掓煡涓繕鍙戠幇鍙﹀涓夊浼氬啓鍥炴棫鍊硷細
+1. `recheckEffectiveRatio()` 姣忔鍙栧€欓€夋椂閲嶇畻锛岀敤鏃у叕寮忚鐩栦簡鍒濇鍒嗙被鐨勬牎鍑嗗€硷紱
+2. `refreshCandidateCache()` 缁欒€佸揩鐓цˉ浠锋牸鏃跺悓鏍风敤鏃у叕寮忥紱
+3. 鍊欓€夐噷**娌″瓨姹囩巼**锛坄currencyFx`锛夛紝閲嶇畻鍙兘閫€鍥為厤缃粯璁ゅ€笺€?
+### 淇硶锛氱紦瀛樺彧瀛樹簨瀹烇紝浠锋牸涓€寰嬬幇绠?- `trimCandidates()` 涓嶅啀杈撳嚭浠讳綍鎶樼畻浠凤紝鏀逛负瀛樺師濮嬪崟浠凤紙micros锛? 姹囩巼
+- 鏂板 `withCalibratedPrice()`锛氬睍绀烘椂鎸夊綋鍓嶅叕寮忕幇绠?- 涓夊鍐欏洖鐐圭粺涓€鏀惰繘 `applyCalibratedPrices()`锛屽彧鏈夎繖涓€涓嚭鍙?- 鍊欓€夋柊澧?`currencyFx`锛岄噸绠椾笉鍐嶄涪姹囩巼
+- `createStore()` 鍔犺浇鏃?state 鏃惰嚜鍔ㄦ姽鎺夋淳鐢熷瓧娈靛苟鍥炲啓锛?  `setChannels()` 钀界洏鍓嶅啀鍏滀竴灞傦紝闃叉璋冪敤鏂瑰瀹屾暣瀵硅薄
+- `strategyStatus()` 閲屾潵鑷?`lastSwitch` 鐨?`row` 涔熺粺涓€鐜扮畻
 
-## 0.11.1 修复：重启后仍显示旧官网价
+### 鏁堟灉
+鏀瑰叕寮?/ 姹囩巼鍙樺姩 鈫?鐣岄潰绔嬪埢鍙橈紝**涓嶉渶瑕佹竻缂撳瓨**銆?鐢ㄧ湡瀹?`state.json` 楠岃瘉锛?5/15 鏉℃棫缂撳瓨鍏ㄩ儴绠楀嚭鏂板€硷紝鏃у叕寮忔畫鐣?0 鏉°€?
+### 楠岃瘉
+- 鏂板 `scripts/cache-price-test.mjs` **7 椤?*銆乣scripts/state-price-test.mjs` **4 椤?*
+- 鍏ㄥ锛歚node --test` **80/80**銆乣self-test` **170/170**
+- 鍐峰惎鍔ㄩ摼璺疄娴嬶細5 鏉¤矾鐢卞叏閮?`calibrated`锛宖lash 绮剧‘绛変簬閿氱偣 楼0.049109
 
-### 故障
-0.11.0 装了、重启了，卡片仍然显示 ¥0.378 / ¥0.189 / ¥1.476 —— 全是旧公式的值。
+## 0.11.0 瀹樼綉鐪熷疄浠凤細鐢?DS 瀹樼綉璐﹀崟鍋氶敋鐐圭殑鏍囧噯鍏紡
 
-### 根因：缓存里存着「算好的价格」
-`state.json` 的候选缓存里持久化了 `officialCnyPerMillion`（旧公式结果），
-而展示路径 `previewCandidateOf()` **直接读缓存、不重算**。
-代码换了，磁盘上那份旧数字还在，界面照读不误。
-
-排查中还发现另外三处会写回旧值：
-1. `recheckEffectiveRatio()` 每次取候选时重算，用旧公式覆盖了初次分类的校准值；
-2. `refreshCandidateCache()` 给老快照补价格时同样用旧公式；
-3. 候选里**没存汇率**（`currencyFx`），重算只能退回配置默认值。
-
-### 修法：缓存只存事实，价格一律现算
-- `trimCandidates()` 不再输出任何折算价，改为存原始单价（micros）+ 汇率
-- 新增 `withCalibratedPrice()`：展示时按当前公式现算
-- 三处写回点统一收进 `applyCalibratedPrices()`，只有这一个出口
-- 候选新增 `currencyFx`，重算不再丢汇率
-- `createStore()` 加载旧 state 时自动抹掉派生字段并回写；
-  `setChannels()` 落盘前再兜一层，防止调用方塞完整对象
-- `strategyStatus()` 里来自 `lastSwitch` 的 `row` 也统一现算
-
-### 效果
-改公式 / 汇率变动 → 界面立刻变，**不需要清缓存**。
-用真实 `state.json` 验证：15/15 条旧缓存全部算出新值，旧公式残留 0 条。
-
-### 验证
-- 新增 `scripts/cache-price-test.mjs` **7 项**、`scripts/state-price-test.mjs` **4 项**
-- 全套：`node --test` **80/80**、`self-test` **170/170**
-- 冷启动链路实测：5 条路由全部 `calibrated`，flash 精确等于锚点 ¥0.049109
-
-## 0.11.0 官网真实价：用 DS 官网账单做锚点的标准公式
-
-### 1) 问题：旧「官网对比」不是官网真实价
-旧算法把站点挂牌价按**拍脑袋的假设**折算：命中率 95%、输出比 3%、汇率 7.2。
-实测用你的官网仪表盘对齐后发现它**虚高 1.67~7.7 倍**：
-
+### 1) 闂锛氭棫銆屽畼缃戝姣斻€嶄笉鏄畼缃戠湡瀹炰环
+鏃х畻娉曟妸绔欑偣鎸傜墝浠锋寜**鎷嶈剳琚嬬殑鍋囪**鎶樼畻锛氬懡涓巼 95%銆佽緭鍑烘瘮 3%銆佹眹鐜?7.2銆?瀹炴祴鐢ㄤ綘鐨勫畼缃戜华琛ㄧ洏瀵归綈鍚庡彂鐜板畠**铏氶珮 1.67~7.7 鍊?*锛?
 ```
-站点挂牌价直算（fx 6.6706）= ¥26.55 / 30 天
-官网实际账单            = ¥15.99 / 30 天
-→ 挂牌价直算高估 66%
+绔欑偣鎸傜墝浠风洿绠楋紙fx 6.6706锛? 楼26.55 / 30 澶?瀹樼綉瀹為檯璐﹀崟            = 楼15.99 / 30 澶?鈫?鎸傜墝浠风洿绠楅珮浼?66%
 ```
 
-差额不是汇率问题——7.3 / 6.73 / 6.6706 三个汇率都差同一量级，换汇率补不平。
-
-### 2) 新增 `lib/official.js`：以你给的 DS 真实数据为准的标准公式
-
-**标准用量结构**（来自 2026-11-17 单日真实明细，不再用假设）：
+宸涓嶆槸姹囩巼闂鈥斺€?.3 / 6.73 / 6.6706 涓変釜姹囩巼閮藉樊鍚屼竴閲忕骇锛屾崲姹囩巼琛ヤ笉骞炽€?
+### 2) 鏂板 `lib/official.js`锛氫互浣犵粰鐨?DS 鐪熷疄鏁版嵁涓哄噯鐨勬爣鍑嗗叕寮?
+**鏍囧噯鐢ㄩ噺缁撴瀯**锛堟潵鑷?2026-11-17 鍗曟棩鐪熷疄鏄庣粏锛屼笉鍐嶇敤鍋囪锛夛細
 ```
-输入(命中缓存) 120,787,328 / 输入(未命中) 1,012,916 / 输出 391,475
-→ 缓存命中率 99.1684%（旧假设 95%，低估）
-→ 输出/输入比 0.3214%（旧假设 3%，高估近 10 倍）
+杈撳叆(鍛戒腑缂撳瓨) 120,787,328 / 杈撳叆(鏈懡涓? 1,012,916 / 杈撳嚭 391,475
+鈫?缂撳瓨鍛戒腑鐜?99.1684%锛堟棫鍋囪 95%锛屼綆浼帮級
+鈫?杈撳嚭/杈撳叆姣?0.3214%锛堟棫鍋囪 3%锛岄珮浼拌繎 10 鍊嶏級
 ```
 
-**公式**（所有模型同一套，只是定价不同）：
+**鍏紡**锛堟墍鏈夋ā鍨嬪悓涓€濂楋紝鍙槸瀹氫环涓嶅悓锛夛細
 ```
-字面价 = (1−命中率)×官方输入价 + 命中率×官方缓存读价 + 输出比×官方输出价
-官网真实价 = 字面价 / 1e6 × 站点实时汇率 × 校准系数
+瀛楅潰浠?= (1鈭掑懡涓巼)脳瀹樻柟杈撳叆浠?+ 鍛戒腑鐜嚸楀畼鏂圭紦瀛樿浠?+ 杈撳嚭姣斆楀畼鏂硅緭鍑轰环
+瀹樼綉鐪熷疄浠?= 瀛楅潰浠?/ 1e6 脳 绔欑偣瀹炴椂姹囩巼 脳 鏍″噯绯绘暟
 ```
-- 官方三档价从站点 listing 的 `official_price` 取
-- 汇率用 listing 自带的 `realtime_ratio_exchange_rate`（站点实时）
-- 校准系数 **59.84%** = 官网实收 ÷ 挂牌价直算
+- 瀹樻柟涓夋。浠蜂粠绔欑偣 listing 鐨?`official_price` 鍙?- 姹囩巼鐢?listing 鑷甫鐨?`realtime_ratio_exchange_rate`锛堢珯鐐瑰疄鏃讹級
+- 鏍″噯绯绘暟 **59.84%** = 瀹樼綉瀹炴敹 梅 鎸傜墝浠风洿绠?
+**闂幆楠岃瘉**锛氱敤杩欏鍏紡鍙嶄唬 flash 鐨?324,561,581 tokens锛屽緱 **楼15.89 vs 楼15.99锛岃宸?0.6%**
+锛堝樊棰濇潵鑷崟鏃ョ粨鏋勫鎺ㄥ埌 30 澶╋級銆?
+### 3) 姹囩巼鏀逛负瀹炴椂 + 鏂伴矞搴﹀彲瑙?瀹炴祴绔欑偣 marketplace 蹇収**姣忓垎閽熸帹杩涗竴娆?*锛坄snapshot_generated_at` 鍓嶇Щ銆乣stale` 娓呴櫎锛夈€?- 姹囩巼鍙?listing 鐨?`realtime_ratio_exchange_rate`锛堝綋鍓?6.6706锛岄殢蹇収鏇存柊锛?- 鏂板 `fxFreshness()` + `FX_SNAPSHOT_TTL_MS = 60s`锛屼笌绔欑偣鑺傚瀵归綈
+- 鐣岄潰鏄剧ず姹囩巼鏉ユ簮涓庢洿鏂版椂闂达紱绔欑偣鏍囦簡 `stale` 灏辫涓洪渶瑕佸埛鏂帮紙鐢ㄥ畠缁欑殑鏉冨▉淇″彿锛?
+### 4) 鐣岄潰
+- 鍗＄墖鏍囩銆屽畼缃戝姣斻€嶁啋 **銆屽畼缃戠湡瀹炰环銆?*锛屾偓鍋滄樉绀烘牎鍑嗗墠/鍚庝袱涓暟瀛椾笌绯绘暟
+- 鏂板銆屽畼缃戠湡瀹炰环鍏紡銆嶅崱鐗囷紝鎶婄粨鏋勬潵婧愩€佹牎鍑嗙郴鏁般€佽处鍗曢敋鐐广€佹眹鐜囨潵婧愬叏鎽婂紑
+- 淇濈暀 `officialListedCnyPerMillion`锛堟寕鐗屼环鐩寸畻锛変緵鎺掓煡瀵规瘮
 
-**闭环验证**：用这套公式反代 flash 的 324,561,581 tokens，得 **¥15.89 vs ¥15.99，误差 0.6%**
-（差额来自单日结构外推到 30 天）。
+### 5) 绾㈢嚎鍒ゅ畾涓嶅彈褰卞搷
+`ratio = 鍟嗗blend / 瀹樻柟blend`锛屾牎鍑嗙郴鏁板湪鍒嗗瓙鍒嗘瘝鍚屾椂鍑虹幇浼氱害鎺夈€?鎵€浠ユ崲鍙ｅ緞**缁濅笉浼?*鎶婂師鏈悎鏍肩殑鍟嗗韪㈡帀鈥斺€斿彧褰卞搷灞曠ず锛屼笉褰卞搷璋佸叆閫夈€?
+### 6) 楠岃瘉
+- 鏂板 `scripts/official-test.mjs` **9 椤?*锛屾牳蹇冩柇瑷€鏄€屽弽浠ｅ繀椤诲洖鍒拌处鍗曟湰韬€?- 鍏ㄥ锛歚node --test` **65/65**銆乣self-test` **170/170**
+- 鐪熷疄绔欑偣璺戦€氾細27 鏉″€欓€夛紝瀹樼綉鐪熷疄浠风粺涓€ 楼0.049109
 
-### 3) 汇率改为实时 + 新鲜度可见
-实测站点 marketplace 快照**每分钟推进一次**（`snapshot_generated_at` 前移、`stale` 清除）。
-- 汇率取 listing 的 `realtime_ratio_exchange_rate`（当前 6.6706，随快照更新）
-- 新增 `fxFreshness()` + `FX_SNAPSHOT_TTL_MS = 60s`，与站点节奏对齐
-- 界面显示汇率来源与更新时间；站点标了 `stale` 就认为需要刷新（用它给的权威信号）
+## 0.10.2 鍥炬爣鐪熸鐢熸晥 + 鎵撳紑瀹樼綉绉诲埌椤堕儴
 
-### 4) 界面
-- 卡片标签「官网对比」→ **「官网真实价」**，悬停显示校准前/后两个数字与系数
-- 新增「官网真实价公式」卡片，把结构来源、校准系数、账单锚点、汇率来源全摊开
-- 保留 `officialListedCnyPerMillion`（挂牌价直算）供排查对比
-
-### 5) 红线判定不受影响
-`ratio = 商家blend / 官方blend`，校准系数在分子分母同时出现会约掉。
-所以换口径**绝不会**把原本合格的商家踢掉——只影响展示，不影响谁入选。
-
-### 6) 验证
-- 新增 `scripts/official-test.mjs` **9 项**，核心断言是「反代必须回到账单本身」
-- 全套：`node --test` **65/65**、`self-test` **170/170**
-- 真实站点跑通：27 条候选，官网真实价统一 ¥0.049109
-
-## 0.10.2 图标真正生效 + 打开官网移到顶部
-
-### 1) 图标为什么上一版没生效
-两个细节都错了，而且宿主**不报任何错**，只是静默回落到内置齿轮：
-
-- **id 必须和 `settings.section` 完全相同**。宿主渲染导航时调
-  `renderSlot('settings.section.icon', {size, active}, {only: row.id})`，
-  `only` 匹配的就是 section 注册时用的 id。上一版图标用了 `a6-failover-icon`
-  （加了个 `-icon` 后缀），永远匹配不上。
-- **必须在 section 的 `inject` 回调内部注册**。图标格子只有在页面 id 存在时才有意义；
-  写在回调外面，section 还没注册图标就先注册了，宿主找不到对应 row。
-- 另外 `only` 是**渲染时**宿主传的调用参数，不是注册字段，上一版把它写进了 register 里。
-
-现在照 `dsh-connect-workbuddy` 的结构：`const SECTION_ID = 'a6-failover'` 一个常量，
-`settings.section` 和 `settings.section.icon` 都用它，图标注册嵌套在 section 回调内，
-并收集 disposer 让两者生命周期绑定。
-
-### 2) 图标改成内嵌 data URI
-WorkBuddy 的 `WORKBUDDY_PLUGIN_ICON` 就是 data URI 常量，照抄这个做法：
-源图是站点自己的 `a6-icon-dark.png`（128×128），缩到 32×32 再 base64，只有 **2.9KB**。
-内嵌而不走远端链接，理由是实测过的：A6 域名解析到私有地址段（172.80.127.x），
-不走代理根本连不上，远端图标会一直加载失败；而且设置面板打开很快，等网络会先闪空白。
-
-### 3) 「打开官网」移到页面最上方
-从「插件设置」卡片里挪到最顶部的概览行（标题/版本/启用状态那一行），靠右。
-它是**跳出去**的动作，不属于任何一组设置；放在内容区会跟着配置一起往下滚，越改越找不着。
-「重读 / 清除本地覆盖」留在设置卡片里。
-
-### 4) 验证
-- 结构自检 10/10：id 一致、嵌套注册、无 `only` 字段、data URI 内嵌、
-  按钮在设置卡之前且只有一处、无保存按钮。
-- 内嵌图标解码校验：2922 字节、PNG 签名正确、32×32，肉眼确认是 A6 品牌图。
-- 全套测试：`node --test` **48/48**、`self-test` **170/170**。
-
-## 0.10.1 设置页：品牌图标、打开官网、去掉保存按钮
-
-### 1) 设置栏图标换成中转站的品牌图
-走宿主自己的通道，**不改 DOM**：`SettingsPanel` 渲染每一行时调
-```
+### 1) 鍥炬爣涓轰粈涔堜笂涓€鐗堟病鐢熸晥
+涓や釜缁嗚妭閮介敊浜嗭紝鑰屼笖瀹夸富**涓嶆姤浠讳綍閿?*锛屽彧鏄潤榛樺洖钀藉埌鍐呯疆榻胯疆锛?
+- **id 蹇呴』鍜?`settings.section` 瀹屽叏鐩稿悓**銆傚涓绘覆鏌撳鑸椂璋?  `renderSlot('settings.section.icon', {size, active}, {only: row.id})`锛?  `only` 鍖归厤鐨勫氨鏄?section 娉ㄥ唽鏃剁敤鐨?id銆備笂涓€鐗堝浘鏍囩敤浜?`a6-failover-icon`
+  锛堝姞浜嗕釜 `-icon` 鍚庣紑锛夛紝姘歌繙鍖归厤涓嶄笂銆?- **蹇呴』鍦?section 鐨?`inject` 鍥炶皟鍐呴儴娉ㄥ唽**銆傚浘鏍囨牸瀛愬彧鏈夊湪椤甸潰 id 瀛樺湪鏃舵墠鏈夋剰涔夛紱
+  鍐欏湪鍥炶皟澶栭潰锛宻ection 杩樻病娉ㄥ唽鍥炬爣灏卞厛娉ㄥ唽浜嗭紝瀹夸富鎵句笉鍒板搴?row銆?- 鍙﹀ `only` 鏄?*娓叉煋鏃?*瀹夸富浼犵殑璋冪敤鍙傛暟锛屼笉鏄敞鍐屽瓧娈碉紝涓婁竴鐗堟妸瀹冨啓杩涗簡 register 閲屻€?
+鐜板湪鐓?`dsh-connect-workbuddy` 鐨勭粨鏋勶細`const SECTION_ID = 'a6-failover'` 涓€涓父閲忥紝
+`settings.section` 鍜?`settings.section.icon` 閮界敤瀹冿紝鍥炬爣娉ㄥ唽宓屽鍦?section 鍥炶皟鍐咃紝
+骞舵敹闆?disposer 璁╀袱鑰呯敓鍛藉懆鏈熺粦瀹氥€?
+### 2) 鍥炬爣鏀规垚鍐呭祵 data URI
+WorkBuddy 鐨?`WORKBUDDY_PLUGIN_ICON` 灏辨槸 data URI 甯搁噺锛岀収鎶勮繖涓仛娉曪細
+婧愬浘鏄珯鐐硅嚜宸辩殑 `a6-icon-dark.png`锛?28脳128锛夛紝缂╁埌 32脳32 鍐?base64锛屽彧鏈?**2.9KB**銆?鍐呭祵鑰屼笉璧拌繙绔摼鎺ワ紝鐞嗙敱鏄疄娴嬭繃鐨勶細A6 鍩熷悕瑙ｆ瀽鍒扮鏈夊湴鍧€娈碉紙172.80.127.x锛夛紝
+涓嶈蛋浠ｇ悊鏍规湰杩炰笉涓婏紝杩滅鍥炬爣浼氫竴鐩村姞杞藉け璐ワ紱鑰屼笖璁剧疆闈㈡澘鎵撳紑寰堝揩锛岀瓑缃戠粶浼氬厛闂┖鐧姐€?
+### 3) 銆屾墦寮€瀹樼綉銆嶇Щ鍒伴〉闈㈡渶涓婃柟
+浠庛€屾彃浠惰缃€嶅崱鐗囬噷鎸埌鏈€椤堕儴鐨勬瑙堣锛堟爣棰?鐗堟湰/鍚敤鐘舵€侀偅涓€琛岋級锛岄潬鍙炽€?瀹冩槸**璺冲嚭鍘?*鐨勫姩浣滐紝涓嶅睘浜庝换浣曚竴缁勮缃紱鏀惧湪鍐呭鍖轰細璺熺潃閰嶇疆涓€璧峰線涓嬫粴锛岃秺鏀硅秺鎵句笉鐫€銆?銆岄噸璇?/ 娓呴櫎鏈湴瑕嗙洊銆嶇暀鍦ㄨ缃崱鐗囬噷銆?
+### 4) 楠岃瘉
+- 缁撴瀯鑷 10/10锛歩d 涓€鑷淬€佸祵濂楁敞鍐屻€佹棤 `only` 瀛楁銆乨ata URI 鍐呭祵銆?  鎸夐挳鍦ㄨ缃崱涔嬪墠涓斿彧鏈変竴澶勩€佹棤淇濆瓨鎸夐挳銆?- 鍐呭祵鍥炬爣瑙ｇ爜鏍￠獙锛?922 瀛楄妭銆丳NG 绛惧悕姝ｇ‘銆?2脳32锛岃倝鐪肩‘璁ゆ槸 A6 鍝佺墝鍥俱€?- 鍏ㄥ娴嬭瘯锛歚node --test` **48/48**銆乣self-test` **170/170**銆?
+## 0.10.1 璁剧疆椤碉細鍝佺墝鍥炬爣銆佹墦寮€瀹樼綉銆佸幓鎺変繚瀛樻寜閽?
+### 1) 璁剧疆鏍忓浘鏍囨崲鎴愪腑杞珯鐨勫搧鐗屽浘
+璧板涓昏嚜宸辩殑閫氶亾锛?*涓嶆敼 DOM**锛歚SettingsPanel` 娓叉煋姣忎竴琛屾椂璋?```
 renderSlot('settings.section.icon', { size, active }, { only: row.id, fallback: navIcon(row.id) })
 ```
-`only` 就是本插件注册 section 时用的 `id`。所以注册到同一个 list 槽、用
-`only: 'a6-failover'` 精确认领自己那一格——别的设置项（账号、模型、插件管理…）不受影响；
-注册失败宿主自动回落内置齿轮图标。
-- 图源用站点自己的 `https://a6api.vip/ui/new/brand/a6-icon-dark.png`（实测 200、image/png、128×128），
-  站点换 logo 时自动跟随；dark 失败换 light，都失败画 A6 圆环矢量兜底，离线不破图。
-
-### 2) 「打开官网」按钮
-- 后端 `status.plugin.dashboardUrl` 由 `defaultControlBase` 拼 `/console/dashboard`
-  （实测该地址 200，与站点控制台一致）。
-- `window.open` 新标签打开；被拦截时退化为同标签跳转。
-
-### 3) 移除保存按钮，改完自动保存
-- 字段改动后 **800ms 防抖**自动提交，标题旁的状态文字显示「保存中…/已自动保存」。
-- 为什么不是失焦即存：数字框每敲一个字符都算改动，失焦会漏掉「改完直接切走」；
-  每次按键都存又会把半截数字（把 0.7 删成空再打 0.5）写进配置。800ms 卡在两者之间。
-- **校验失败不写盘**：非法数字只在界面标红，自动保存不会把坏值落下去。
-- 后端 `saveOverrides` 本来就是增量合并（`{...current, ...picked}`），
-  所以自动保存只提交变化字段也不会丢掉其它已存的值。
-- 保留「重读」和「清除本地覆盖」——它们不是保存，是恢复类操作。
-
-### 4) 验证
-- 图标 URL 实测可加载：`brand icon loaded: true, natural size: 128×128`。
-- `/console/dashboard`、`/console/token`、`/console` 均返回 200。
-- 全套测试：`node --test` **48/48**、`self-test` **170/170**。
-
-## 0.10.0 胶囊改用站点真实账单：实测单价 + 官网对照 + 本会话花费
-
-### 1) 官网真实价：改用站点自己维护的官价
-- 站点的 listing 里带 `official_price`，与 DeepSeek 公布价一致（flash：输入 0.3 USD/M、
-  缓存读 0.06、输出 1.2）。插件直接读它，再乘站点汇率，得到 `¥2.19 / ¥0.44 / ¥8.76` 每百万 tok。
-- 原来的「官网对比」是拿候选表的官价估算；现在有实测日志时，单价和官网价**来自同一条真实请求**，
-  比例是同一口径相除，不再是两个来源拼出来。
-
-### 2) 单价改为「站点调用日志实测」
-新增 `lib/ledger.js`，读 `/api/log/self`：
-- **单价**用 `marketplace_price_input_micros`（每百万 tok 的百万分之一美元）折算，
-  取最近 8 条中位数抗噪。
-- **金额**用 `quota`——那是站点**已经扣掉的**钱，不是估算。
-- 换算 `1 USD = 500000 quota`，用 398 条真实日志验证：去掉地板价补贴后
-  「实际 quota ÷ 理论 quota」= **1.000**，精确成立；汇率取站点自报 `usd_exchange_rate = 7.3`。
-
-实测确认的两个坑（已写进代码注释）：
-- `channel_ratio_cny` **不是价格**，是相对官网的倍率
-  （1765 / 300000 = 0.005883，与该字段值完全相同）。
-- 67/398 条请求触发 `model-minimum-charge-v1` 地板价：真实按量只值 1 quota，站点扣 5。
-  所以「单价 × token」永远算不准，必须记实扣。
-
-### 3) 胶囊新增「本会话已花费」
-- 启动时记一个日志 id 基线，之后只累计比它新的记录，得到本次运行的实扣金额。
-- 胶囊文本从 `¥0.0129/M · 官网 7%` 变成
-  `¥0.107/M · 官网9.8% · 本会话 ¥0.0432`（三个数字各自独立，缺哪个就不显示哪个）。
-- 悬停给出完整账：单价来源与样本数、输入/输出/缓存读三档单价、官网同项价、地板上浮比例、
-  会话请求数与 token 明细、折合混合单价、站点汇率。
-
-实测示例（真实日志 398 条）：同样这批 token 走官网要 **¥45.81**，站点实扣 **¥1.65**，省 96.4%。
-
-### 4) 不拖慢输入框
-账单按需刷新但**不让请求等它**：先用上次缓存回一版（前端照旧轮询），后台再补一次。
-日志接口正常 3 秒内返回，站点慢时也不会卡住打字。
-
-### 5) 测试
-- 新增 `scripts/ledger-test.mjs` 8 项，用真实日志的字段结构断言换算（含 `channel_ratio` 是倍率这条）。
-- 全套：`node --test` **48/48**、`self-test` **170/170**。
-
-## 0.9.1 撤销 0.9.0 的策略持久化：重启即回到平台默认
-
-按用户要求还原：**重启 DSH 后就是平台默认策略**。
-
-- 移除 `store.policyMode()` / `setPolicyMode()` 与 `loadPolicy()`，策略重新只存在内存里，
-  启动必为 `platform`。
-- `startRecovery()` 恢复成无条件清账：每次启动都把该令牌下遗留的固定商家清掉，
-  让平台路由从干净状态开始。`beginRequest()` 同样恢复无条件 `ensurePlatform()`。
-- 保留 0.9.0 里唯一真正的改进：`setStrategy('platform')` 清理失败时不谎报「已恢复」，
-  而是把 `owned` 回填 `pendingRestore` 继续拦请求并抛错。
-- 设置页文案改为「重启 DSH 后一定回到这个状态」「智能路由只在本次运行有效」。
-- 测试：self-test 170 项、`node --test` 40/40；4 条用例按新旧语义两度改写的部分已
-  还原为「启动清理」的断言，其中一条只放宽为「最终清干净」而非「恰好清 1 次」。
-- **保留**：路由卡网格、价格胶囊、`switchSeq` 即时刷新，均不受本次撤销影响。
-
-## 0.9.0 平台默认就是平台默认：插件不再自动接管
-
-- **启动不再动平台**：`startRecovery()` 在平台默认模式下什么都不做——不遍历令牌、不 `listPins`、
-  不 `unpin`。以前它无条件跑 `ensurePlatform()` 把令牌下**所有**固定商家清掉（包括你在控制台
-  自己 pin 的渠道），这是「插件默认在切平台策略」的根源。现在的边界：只有本插件写下的 pin
-  （`ownedPins`）会被归还，别人的一概不碰。
-- **`beginRequest` 同样收口**：`manual=false` 时不再调 `ensurePlatform()`，只做「还自己的账」。
-  平台默认模式下一次控制面请求都不发。
-- **策略落盘**：新增 `store.policyMode()` / `setPolicyMode()`，选择存进 `state.json`。
-  以前策略只活在内存里，重启必然回到 platform，而启动清理又同时在动平台——两者叠在一起
-  才像「默认接管」。现在重启按你最后一次明确的选择恢复，默认 `platform`。
-- **显式切换仍然完整清理**：`setStrategy('platform')` 走 `startRecovery([], { force: true })`，
-  该清的照清；清不掉就抛错并把 `owned` 塞回 `pendingRestore`，继续拦受影响请求——
-  不会谎报「已恢复」然后带着旧 pin 静默跑。
-- 设置页在平台默认下明写「插件不动平台的固定商家，也不自动选商」；智能路由下明写
-  「已记住，重启后仍生效」。
-- 测试：self-test 177 项（新增 6 项策略落盘）、`node --test` 40/40，其中 4 条旧用例按新语义
-  重写——它们原本断言「启动清理 2 次控制面请求」，现在反过来断言「启动 0 次」。
-
-## 0.8.9 换商后胶囊立刻跟着变
-
-回答「中途智能路由换商家，胶囊会跟着变吗」：会，但 0.8.8 有两处不到位，已修。
-
-- 延迟：原来只靠 20 秒轮询，换完商最长要等 20 秒胶囊才更新。新增 `switcher.switchSeq()`（换商单调计数，
-  adopt / 自动 pin / 手动选商三处自增），`/a6-failover/price` 带上它；前端发现值变了立刻重拉，
-  并在 1.2 秒后再补一次，让「牌已经翻到下一家」后胶囊尽快收敛。20 秒轮询退化为纯兜底。
-- 语义：换商只对**下一轮**生效，正在跑的这一轮仍在旧商家上。胶囊悬停现在写「下一轮将打 #渠道」，
-  并在此刻有请求在跑时补一句「本轮请求已在旧商家上执行」，避免把新价看成本轮实际花费。
-- 测试：self-test 170 项、node --test 40/40、编码检查全绿；`switchSeq` 三个自增点与导出已静态校验。
-
-## 0.8.8 输入框价格胶囊：选中 a6 模型就显示「比官网便宜多少」
-
-- 新增 `conversation.input.right`（list 槽，加性）贡献：选中受管 a6 模型时，在发送按钮左侧显示一枚胶囊
-  `¥0.0129/M · 官网 7%`，绿色=比官网便宜、橙色=比官网贵；悬停显示渠道、官网同用量价、缓存命中与是否只是候选参考。
-- 不抢 `conversation.input.model.label`：那是 single 槽，dsh-connect-workbuddy 已用 priority -105 占用，
-  抢过去会把它顶掉。list 槽两边共存。
-- 新端点 `/a6-failover/price?provider=&model=`：只回这个模型的成本/官网价/比例/缓存/延迟几个数，
-  20 秒轮询；不复用整包 `/a6-failover/status`（几百 KB，会拖慢输入）。
-- 非受管模型、插件停用、取不到价格时整块不渲染，不占位也不报错。
-- 修复：胶囊之前整块不渲染。`conversation.input.right` 是 list 槽，ownerProps 为空对象（不传
-  provider/model），组件第一行就拿到 undefined 直接返回 null；`modelSelection` 也不是暴露给插件的
-  公开投影。现在改为读模型选择器在 trigger 上声明的 `data-provider-id` / `data-model-id`
-  （model-selection README 文档化的定位方式），并用 `role="menu/dialog/listbox/aria-modal"` 排除
-  菜单里同名属性的选项行，菜单打开时不会误读。
-- 测试：self-test 170 项、node --test 40/40、编码检查全绿。
-
-## 0.8.7 按真实账单比价：比官网贵就不选
-
-目标只有一个——**只用比官网便宜的商家**。0.8.6 之前的门槛全靠「假设命中率 × 报价」估算：
-新商家按 20% 命中率猜，老商家按实测命中率推。估算一旦乐观（真实输出占比远高于 3%、
-上游缓存根本没命中），看起来 0.5 倍官网价的商家，月底账单会比官网还贵。
-
-- 新增**实测真实成本比** `actualRatio`（pricing.actualCostRatio）：拿这台机器真的打出去的
-  token 分布（缓存读 / 缓存写 / 未命中输入 / 输出）分别乘商家报价与官方报价，直接比一次。
-  零假设——命中率、输出比都是请求自己长出来的，估算是可能错的，账单不会。
-- 门槛统一吃这个口径：`classifyListing` 与 `refreshCandidateCache` 在样本够时按 `actualRatio`
-  判 `maxEffectiveRatio`，超线当场剔除（reason=`actual-over-70pct`）；样本不足（默认 <3 次）
-  才退回估算，绝不一两次请求给新商家定罪。
-- 新增**绝对红线** `requireBelowOfficial`（默认开）：无论 `maxEffectiveRatio` 被调多松，
-  都不选成本 ≥ 官网的商家；`officialCeilingRatio`（默认 1）可与门槛取更严者。
-- 打分改为**实测优先**：有 `actualRatio` 就用它做成本项，没有才用估算 `effRatio`；
-  未实测商家额外乘 `unmeasuredCostPenalty`（默认 10%），把「看起来便宜」排到「已经证明便宜」后面。
-- state 的 usage 统计多带 `cacheRead / cacheWrite / uncachedInput / output` 原始 token 明细，
-  命中率与成本共用同一份数据，不再靠命中率反推。
-- 配置/设置持久化/状态接口同步：`requireBelowOfficial`、`officialCeilingRatio`、
-  `actualCostMinSamples`、`unmeasuredCostPenalty`，设置页可见。
-- 设置页「当前路由策略」改成卡片网格（`auto-fill minmax(290px,1fr)`，一行至少两列）：
-  每条路由只留模型名、商家/渠道、成本、缓存、延迟、速度六项，按钮缩成「选最佳 / 换一家」。
-- 成本行并排显示**预估官网成本**：`¥0.028 / 官网 ¥0.100（28%）`，一眼看出比官网便宜多少；
-  老快照缺官方折算价时按快照价格补算，不必等重新拉表。
-- 测试：self-test 170 项（新增 14 项：账单口径超线剔除、样本不足不判、刷新时剔除、
-  红线兜底、未实测惩罚翻转排序）、node --test 40/40、编码检查全绿。
-
-## 0.8.6 工具数量超限 400 也允许换商
-
-- 现象：请求携带 342 个工具声明时，某些商家上游返回 400「Chat tools carries 342 declarations; the limit is 256」，插件当成永久错误直接判失败。
-- 跨商家实测：同样 342 工具请求，当前商家 400，换 ch5795/5276/7440/7429 全部 200——是部分商家的上游限制，换商可绕开，并非模型通用硬限制。
-- 修复：stream-guard.js 新增 isToolLimitFacts 识别「tools ... declarations ... limit N」字样，判为可换商、非永久、立即换商（reason=merchant-tool-limit）；只匹配明确的上限错误，避免把真正的请求格式错误误判。
-- 测试：self-test 156 项（新增 4 项工具超限断言）、node --test 41/41、编码检查全绿。
-
-## 0.8.5 输出后卡住时换商继续当前任务
-
-- 现象：商家输出一段正文后停滞（`A6_STREAM_STALL`，post-output stall），插件虽隔离了问题商家并为下一轮绑了新商家，但当前轮被判失败、要用户手动重发。
-- 根因：`stream-guard.js` 的 `classifyFailure` 对 `sawVisible`（已有输出）一律 `retryable=false`——本是防止重放重复执行工具调用副作用，但把"纯文本后卡住"也误伤了。
-- 修复：跟踪本次流是否出现过工具调用块（`sawToolCall`）。`A6_STREAM_STALL` 且已有输出但**无工具调用**时，判为可重试且 `switchImmediately=true`（同一家已卡，原路重试无意义，直接换商重放当前轮）；出现过工具调用则保持不可重试，防止重复副作用。
-- 日志实证：ch5565 stall → 隔离 → 换到 ch7394（2 秒），但当前轮仍抛错；修复后这类纯文本 stall 在当前轮换商重放继续任务。
-- 测试：guard-test 新增 2 项（纯文本 stall 换商重放 / 带工具 stall 不重放）；self-test、node --test、编码检查全绿。
-
-## 0.8.4 生成速度实测 + 延迟字段改名
-
-- **新增「生成速度」**（token/秒）：取自本机每次真实请求的 `usage.outputTokens` 除以「首个可见字到流结束」的毫秒数。
-  - 只算首块之后那一段：首块延迟是排队与冷启动，和吐字快慢是两件事，混在一起会让首块快的商家显得也快。
-  - 耗时 < 200 ms 的样本直接丢弃，避免分母被计时精度放大。
-  - 多笔样本按「总输出 token / 总耗时」折算，不是各笔速度求平均；与命中率共用三天半衰期衰减，比值不受衰减影响。
-  - 站点侧没有任何吞吐字段（82 个 listing 字段逐个核对过），所以只显示本机实测，没有实测就显示「暂无」，不拿 p50 反推。
-- **延迟显示改名并精简**：设置页每条路由原来显示「候选延迟 P50」和「打分用延迟」两行，现合并为一行「首字延迟」；商家表原来的 `p50` 列换成「首字延迟」「生成速度」两列。
-- 商家表新增列后仍受「缓存前 N 家」限制，不额外拉表。
-- 测试：self-test 152 项（新增 10 项生成速度断言）、node --test 42/42 全绿。
-
-## 0.8.3 新增「换一家」按钮（按排序依次切换）
-
-- 每条路由在「选最佳商家」旁新增「换一家」按钮。
-  - **选最佳商家**：-force 重排候选表，固定排序快照，从第 1 家开始（`mode=reset`）。
-  - **换一家**：沿刚固定的排序快照依次取第 2/3/4… 家，跳过已失效渠道，到末尾后重新排序从头来（`mode=next`）。
-- 摘要显示「第 N/M 家」序号；后端 `selectBest` 加 `mode` 参数与 `manualOrder` 内存态（重启后自动降级为 reset）。
-- endpoint `/a6-failover/select-best` 接受 `mode: reset|next`；固定失败会回退序号，不留半条账本。
-- 测试：self-test 142 项（新增 5 项序号逻辑）、node --test 41/41 全绿。
-
-## 0.8.2 设置页权重改用滑条
-
-- 成本/可靠性/延迟三个权重字段从纯数字输入框改成**滑条 + 数值输入框**：滑条范围 0~200、步长 5，可拖动快速调，也可在旁边输入框填精确值（校验上限放宽到 0~1000）。
-- `Field` 组件新增 `slider` 类型；保存校验与 numeric 字段初始化同步兼容 slider。其余参数输入方式不变。
-- 测试：self-test 137 项、node --test 41/41 全绿。
-
-## 0.8.1 统一门槛与打分的成本口径
-
-解决「成本权重 90 却选出 effRatio 超门槛的贵商家」。
-
-- **根因**：门槛对未实测商家用「官网同等命中率」的标价倍率判（如 0.23 通过），打分却用真实成本倍率 effRatio（1.37 排前面）——两个口径不一致，超线商家漏进候选表。实测候选 59 家里有 13 家 effRatio>0.7。
-- **修复**：
-  - `selector.js` 门槛统一用 `priced.ratio`（effRatio），删掉 headline 双口径逻辑；超 `maxEffectiveRatio` 直接剔除。
-  - `config.js` 的 `unmeasuredMerchantCacheHitRate` 默认 0 → 0.2（用户在用值），未实测商家按 20% 命中率估算真实成本，不再按 0 命中率悲观判死。门槛与打分同一基准。
-  - `status.js` 增加展示该假设值。
-- **验收**：真实站点 deepseek-v4.1-flash 候选表中 effRatio>0.7 的商家从 13 家降到 0 家；用户 config.json 该键同步改为 0.2（备份 `.pre-gate-fix-bak`）。
-- 测试：self-test 137 项、node --test 41/41 全绿（更新了 4 处因口径变化失效的 fixture）。
-
-## 0.8.0 手动选最佳商家 + 设置页直观展示
-
-- 新增设置页「选最佳商家」按钮：每条已管理的路由旁点击后，按当前候选表（真实成本/成功率/延迟打分）取第一名，排除当前固定商家，直接固定过去并回查确认，1~2 秒完成。
-- 后端新增 `/a6-failover/select-best`（POST，body: provider/model）：`switcher.selectBest()` 复用现有选商与账本机制；失败时清理账本、不污染站点 pin。
-- UI 每条路由的摘要直接显示「当前 #渠道ID」，展开可见商家/渠道、预计成本、缓存命中率、延迟，选完立即刷新状态。
-- 端到端实测：选中 ch7274 并返回完整价格/缓存/延迟信息，测试后已恢复原固定商家。
-- 测试仍全绿：self-test 136 项、node --test 41/41、编码检查通过。
-
-## 0.7.9 商家非标准格式错误（reasoning_content）允许换商
-
-- **背景**：某些中转站上游不是标准 OpenAI 格式——思考模式 + 工具调用时，强制要求历史 assistant 消息带 `reasoning_content`（标准格式不需要）。跨商家实测：同一标准请求在 1764/6940/7030 返回 200，只有 5927 返回 400 `invalid_request`。
-- **修正**：`stream-guard.js` 的 `failureFacts` 现在把 `reason`/`upstream_message`/`detail` 等字段也纳入错误文本；`classifyFailure` 新增精确识别——`INVALID_REQUEST`/4xx 且错误文本含 `reasoning_content` + `required/missing/缺少/必填`，判为可换商（`switchImmediately`），不再当永久错误放行。其它 4xx（AUTH/QUOTA/MODEL_NOT_FOUND 等）保持 permanent。
-- 这样遇到 5927 这类"格式挑剔"的商家会自动换到兼容的商家，无需改请求体。
-- 测试：self-test 136 项（新增 5 项格式错误识别）、node --test 41 项全绿。
-
-## 0.7.8 修复 tokenPlainKey 未传连接参数导致崩溃
-
-- `tokenPlainKey()` 函数体引用了 `connectionMode` / `directProbeMs`，但函数签名没收这两个参数，任何调用都会在代理/直连配置下抛 `ReferenceError: connectionMode is not defined`。已补进签名并透传给 `a6Request`。
-- 补回归测试：验证 `tokenPlainKey` 能正常返回明文 key（self-test 131 项）。
-- 排查 `reasoning_content is required in thinking mode with tools` 报错（用户会话）：确认是**请求体问题**——思考模型要求历史 assistant 消息带 `reasoning_content`，换商家无效（实测带该字段或去掉历史 assistant 均 200）。插件把它判为 permanent 错误不换商是正确行为，未改动这块逻辑。
-
-## 0.7.7 设置持久化：参数固化进默认值，配置文件只留个人凭证
-
-解决「插件更新后设置被恢复默认」的问题。
-
-- **把用户在用的全部非个人参数固化成插件 DEFAULTS**（13 项）：`reliabilityWeight` 10、`latencyWeight` 80、`hardP50Ms` 10000、`maxFailRate` 20、`minContextWindowTokens` 290000、`firstResponseTimeoutMs` 55000、`firstResponseBudgetMs` 60000、`maxSwitchesPerCall` 6、`maxSwitchesPerHour` 50、`takeOverExistingPin` true、`verbose` true 等。这样配置覆盖层被清空/覆盖安装后，生效值仍是用户在用的值。
-- **个人凭证仍走外部配置**：`accessToken`、`userId`、`defaultControlBase` 等接入字段保留在 `~/.dsh/a6-failover/config.json`（插件目录外，覆盖安装不碰），该文件已从 57 项精简到 7 项。
-- **保存加自动备份**：`saveOverrides` 写盘前先把当前 config.json 复制为 `config.json.bak`（只留上一版）。
-- **启动自动恢复**：`loadOverrides` 发现主文件丢失但 `.bak` 存在时，自动恢复一次。
-- 验收：精简后的 config.json 合并新默认值，生效配置与原 57 项完整配置逐字段一致。
-- 测试：self-test 130 项（修正 1 处依赖旧默认 0 的用例）、node --test 41 项全绿。
-
-> 原完整设置已备份到 `~/.dsh/a6-failover-settings-backup.json`（插件目录外）。
-
-## 0.7.6 移除样本数门槛，每次取候选按最新实测重判真实成本
-
-修掉一个"商家实测变贵了却仍被选中"的问题（典型：4183 实测命中率只有 40%，真实成本是官网的 1.3 倍，超过 0.7 门槛，却因为门槛只在拉表时判一次而一直留在候选里排第一）。
-
-- **移除 `minSamples`（设置页「商家统计至少需要几次请求」）**：不再因站点 `sample_count` 少就淘汰商家。样本少的商家也进候选，好坏交给实测重判。配置/覆盖层/设置页/状态输出全链路删除。
-- **每次取候选按最新实测重判真实成本门槛**（`refreshCandidateCache`）：用当前实测命中率重算 `effRatio`，超过 `maxEffectiveRatio`（默认 0.7）当场剔除；实测命中率的商家才重判，无实测的沿用快照判定不误杀。重判同时更新 `effRatio`/`cnyPerMillion`，让打分也用最新值。
-- **候选快照补全官方报价字段**：新增 `officialOutputMicros / officialCacheReadMicros / officialCacheWriteMicros / pricingCurrency`，供重算使用。老快照缺字段时跳过重判（等下次刷新），不误杀。
-- `selectionKey` 版本 4→5（快照结构变了，旧缓存失效重拉）。
-- 实测：新快照 145 家经重判剔除 2 家超标商家，4183（实测命中率 40%、eff 1.30）被正确剔除。
-- 测试：self-test 130 项（新增 3 项重判用例）、node --test 41 项全绿。
-
-## 0.7.5 换用市场搜索接口：单模型 571KB，只刷 DSH 在用模型，汇率自动取
-
-这一版把商家表从「每模型全量下载 15MB」改成「服务端按模型过滤 571KB」。
-
-- **新增 `fetchChannelSearch()`**：改用网页市场页在用的 `/api/marketplace/channels/search?model=X&page=1&page_size=500`。
-  - 实测同一模型：旧接口 15.47MB / 7.6s（服务端**忽略** model_name，返回全站 7455 listing）；新接口 571KB / 0.4s（服务端已过滤，193 条）。小 26 倍、快 19 倍。
-  - 字段与旧接口逐字段一致（67 个），`classifyListing` 需要的报价/延迟/成功率/缓存价全在。
-  - **保留旧接口回退**：新接口失败（404/权限变化）自动降级到 `/api/marketplace/channels`。
-  - `parseCandidates` 兼容新接口的扁平 `data.items[]` 结构（原来只认 `channel[].listings[]`）。
-- **只刷 DSH 实际用过的模型**：后台刷新的模型清单从「已缓存表的模型」改为
-  `knownRoutes ∪ prewarmRoutes ∪ owned ∪ allChannels` 并集（只有真实请求过/配置过/固定过/缓存过的模型）。站点上新冒出来、DSH 没添加的模型永远不下载。
-- **刷新频率 30min → 1h**：`channelsRefreshMs` 默认 3600000；`channelCacheTtlMs` 默认 3300000（55 分钟）；`channelsTimeoutMs` 默认 30000（新接口够快）。`QUOTE_MAX_AGE_MS` 60min 不变。
-- **移除 `fxCnyPerUsd` 配置项**：汇率直接从 listing 的 `realtime_ratio_exchange_rate` 取（站点实时支付汇率，实测 6.6757），取不到时用内置兜底 7.2。设置页对应输入框已删除，配置覆盖层也清掉了这个键。
-- `selectionKey` 版本 3→4（配置结构变了，让旧缓存失效重拉）。
-- 实测（真实站点）：新接口拉表 1.62s / 71 家（原 25.7s），缓存命中 0ms，真实切换 1.20s 成功 pin ch=5697。
-- 测试：self-test 127 项、node --test 41 项全绿，编码检查干净。
-
-## 0.7.4 每次换商独立计时 + 上下文窗口下限
-
-- **首块预算不再整轮共用**：去掉 `totalDeadline`，改成每次尝试各算各的。原商家连同它的同路重试共用一笔 `firstResponseTimeoutMs`（默认 30 秒，到点才换商）；每换到一家新商家重新计一笔 `firstResponseBudgetMs`。设置页把「换到新商家后等首块的上限」从 180 秒改成 60 秒，就是每家新商家最多等 60 秒，不会因为前一家慢就把后面的机会吃光。
-- **控制面改用独立超时**：向站点确认固定商家的往返走 `controlTimeoutMs`（独立计时，下限 200 毫秒），既不吃首块预算，超时也只表示这次不换商（`A6_SWITCH_TIMEOUT`），不再让整个请求失败。
-- **新增 `minContextWindowTokens`**（默认 `0`，不过滤）：设成 300000 就过滤明显放不下长上下文的商家。站点接口没有窗口字段，因此只认有证据的来源——商家描述里自述的「1M上下文 / 500k context / 25万上下文 / 上下文 128K」，或上游报错里直说的 `maximum context length is N`（本地保留 7 天）。两者都有取较小值；**无证据的商家一律保留**，不按猜测淘汰。设置页商家表新增「上下文」列区分声明值、实测值与未知。
-- **新增 `parseContextCapacity`**：只接受上游明确写出的窗口上限。不用 DSH 自己的压缩报错反推，因为那个阈值本来就是按模型窗口减预留算出来的，会把模型的窗口当成商家的窗口。
-- 回归：`scripts/guard-test.mjs` 三条依赖共享预算的旧测试改为验证独立计时（19 项全过）；`scripts/self-test.mjs` 新增 14 项窗口解析与过滤断言（127 项全过）；`routing-test` 5 项、`delivery-test` 16 项、编码检查均通过。
-
-## 0.7.3 限制访问提示改为可换商重试
-
-- 识别到占位响应 ID 后，先扣住“临时限制访问”的提示正文；finish 确认是占位错误时丢弃这段文字并按可恢复错误处理，不再冒充成功回答，也不会把错误文案显示给用户。
-- 这类错误即使已出现正文也允许换商家；跳过同商家重试，直接切换到下一个候选。普通错误在已输出正文后仍不重播，避免重复交付。
-- 新增回归：占位错误触发换商且提示文案不外泄；普通响应 ID 正常交付。
-
-## 0.7.2 识别上游限制访问占位响应
-
-- 将实际会话中确认的 responseId `resp_freeipblk00000000000000000` 从正常 stop 转为 `A6_UPSTREAM_ACCESS_RESTRICTED`，不再记为成功。
-- 只匹配该明确标记，不按普通回答的关键词判错。标记在 finish 才出现，已交付内容后不重播；未验证限制来源或换商能否解决。
-
-## 0.7.1 直连优先，失败自动切代理
-
-- **新增 `connectionMode`**（默认 `direct-first`）：先直连，直连在 `directProbeMs`（默认 1500ms）内连不上就自动切代理。可选 `proxy-first` / `direct-only` / `proxy-only`。
-  - 直连给短探活超时，避免每次都等 10~20 秒才切代理；连得上就一直走直连，不碰代理。
-  - HTTP 4xx/5xx 是站点真的回了，不算「连不上」，不会绕代理。
-  - 修了 `viaProxy` 闭包引用了未声明的 `proxyUrl` 变量（会让所有代理请求 0 秒失败并被包装成 `A6_NETWORK`）。
-- 设置页新增「连接方式」下拉与「直连探活超时」字段；`lib/overrides.js` 同步加入白名单。
-- 实测：`proxy-only` 1.21s OK；`direct-first` 2.38s OK（1.5s 探活失败后切代理）。
-- 修复后的全量测试：self-test 108 项、node --test 38 项全绿，编码检查干净。
-
-## 0.7.0 代理支持 + 切换不再现场拉表
-
-这一版解决「网页明明能打开，插件却一直失败」的根本原因。
-
-- **新增 `proxyUrl`**：A6API 的域名（`main.apisnode.cc`）解析到 **172.80.127.x 私有地址段**，直连必然超时，浏览器能打开是因为走了系统代理。Node 的 fetch 不读系统代理，所以之前所有控制面请求都在连一个够不着的私网 IP。
-  - 用 Node 内置 `http`/`https` 手写 CONNECT 隧道（不依赖 undici，DSH 的 Node 里 import 不到它）。
-  - **CONNECT 之后必须手动 `tls.connect`**：直接把裸 socket 交给 `https.Agent.createConnection`，Agent 会认为「已是 TLS 会话」而跳过握手，明文发到 443 上，边缘节点回 `HTTP 400 Domain Not Configured`——看起来像域名没配，实际是没加密。
-  - 隧道串行化：本地代理解析（verge-mihomo）在同时开多条隧道时会掐掉新连接，25 MB 的表和订阅列表并发会互相搞死。
-- **补全 `proxyUrl` 透传**：`pinChannel` / `unpinChannel` / `tokenPlainKey` 三个函数之前没带这个参数，导致「查 pin 正常、写 pin 必然失败」。
-- **切换只读缓存，绝不现场拉表**：商家表实测 25 MB、15~60 秒。现在 `pickCachedCandidates` 只读本地缓存（毫秒级），表由新增的 `channelsRefreshMs`（默认 30 分钟）后台刷新。
-- **新增 `channelsTimeoutMs`**（默认 90 秒）：商家表专用超时，不再和「查 pin」那种几百字节的请求共用 `controlTimeoutMs`（20 秒）。
-- `planSwitch` 的整体兜底超时改为 `controlTimeoutMs + channelsTimeoutMs`，只防挂死，不再误伤。
-- 实测（真实站点）：预热商家表 25.7s / 73 家 → 切换 **5.81s 成功，pin 到 ch228**。
-
-## 0.6.7 控制面不可用时降级，不再让整轮对话失败
-
-站点整体挂掉（TCP 通、HTTP 全超时）时，插件原本每轮都去试一次切换、失败锁 15 秒、下一轮再试，失败次数一路堆到 36，最后抛 `A6_ROUTE_NOT_READY` 让整轮对话失败。用户看到的就是「处理失败 · 控制面处于冷却期」反复出现。
-
-- **新增控制面熔断**：连续失败超过 `controlUnavailableMs`（默认 **2 分钟**）后整体放弃，不再打扰控制面，直接把请求交给平台默认路由跑完。`0` 关闭（旧行为）。
-- **新增低频探活**：降级期间每 `controlProbeMs`（默认 30 秒）只读探测一次，站点一活过来立刻恢复智能选商，并记 `control-recovered` 事件。
-- **四处放行**（原本都抛 `A6_ROUTE_NOT_READY`）：
-  - `planSwitch` 熔断短路带 `unavailable` 标记，不再去试备用路由；
-  - `beginRequest` 遇到 `unavailable` 只记 `control-degraded` 事件并放行；
-  - `ensurePlatform` 清理固定商家失败时，控制面不可用就放行（残留 pin 交给平台路由处理）；
-  - `restoringAll` / `restorePending` 在控制面不可用时不再拦请求。
-- 冷却期本身也参与熔断判定（冷却只表示「别立刻重试」，熔断才是「整体放弃」）。
-- 实测（死站）：第 1 次 10.6 秒超时 → 第 2 次熔断 → 入口 **2 毫秒**返回放行，不再抛错。
-
-## 0.6.6 按官网真实账单校准
-
-- **修一个静默失效的 bug**：`normalizeWorkload` 不是幂等的——它读配置键 `unmeasuredMerchantCacheHitRate`，却输出短名 `unmeasuredCacheHitRate`，而 `priceModel` 内部会再洗一次，第二次就读不到，把商家缓存假设**静默清成 0**。后果是所有商家都被按「完全无缓存」估价，真实成本高估数倍，且没有任何报错。现在两套键名都认，`outputToInput` 同理。
-- **新增 `officialPriceOverride`**：官网基准价（元/百万 token，`{input, output, cacheRead}`）。实测站点返回的 `official_price` 比 DeepSeek 官网真实账单低一个数量级（站点 ¥0.15 输入 vs 账单折算 ¥1.0 量级），拿站点价当分母会让所有商家都显得贵、门槛误杀合格商家。填了就替换分母，留空仍用站点价。
-- 覆盖值按商家那条报文的单位解释，不篡改 `pricing_currency` / `pricing_unit`，避免 `priceBasis` 判币种冲突。
-- 实测影响（193 条 listing，官网基准改用真实账单校准后）：成本超线淘汰从 8 家降到 **1 家**，真实成本回到 0.22~0.83 的合理区间。
-
-## 0.6.5 选商口径三项修正
-
-- **价格门槛改用商家自己的真实成本**：以前用「官网同等命中率」判门槛，会放进来「标价便宜、缓存读价极低、实际几乎不命中」的商家（实测案例：input 0.44 倍看着达标，按实测 15% 命中率算是官网的 2.59 倍）。现在有本机实测命中率就按真实成本判；**还没实测过的商家仍按标价倍率判**，不会被 `unmeasuredMerchantCacheHitRate=0` 一次打死。
-- **p50 退出打分，只做入选门槛**：`hardP50Ms` 与「取较快一半」继续用 p50，`rankCandidates` 不再读 p50。以前 p50 既筛又算分，等于对历史慢的商家罚两次，还会让「历史上一直很快、此刻很慢」的商家占到不该有的延迟分。
-- **延迟得分改用站点「延迟」列**：新增 `siteLatencyOf()`，优先取 listing 的 `last_test_response_ms`（站点最近一次真实响应耗时），没测过才退回 p50 并标记 `p50-fallback`；本机首块实测够 2 个样本时用实测覆盖，标记 `measured-first-block`。状态页新增「打分用延迟」一行，能看出这个数是站点实测、p50 兜底还是本机实测。
-- 顺带修掉一个旧 bug：`classifyListing` 过去总把 `unmeasuredMerchantCacheHitRate` 当成实测值传给 `priceModel`，使 `merchantCacheHitMeasured` 误报为 true。现在命中率是三态（实测 / 配置写死 / 未测），未测时交给 `priceModel` 自己兜底。
-- 实测影响（193 条 listing、本机 6 家已有实测）：门槛从「全部放行」变成淘汰 66 家成本超线；channel 4137 由第 1 名变为淘汰，7074 由第 8 名升到第 3 名。
-
-## 0.6.4 接管站点已有的固定商家
-
-- 新增 `takeOverExistingPin`（设置页「2 · 商家筛选与打分」→「接管站点已有的固定商家」，默认关闭）。关闭时行为与 0.6.3 一致：站点上出现非本插件设置的固定商家就保留它，本次选商以 `A6_ROUTE_NOT_READY` 结束。
-- 开启后：先按价格与质量门槛选候选。选出更合适的商家 → 解除外部固定、改绑候选，失败则把原固定按原 `fallback_to_smart_routing` 还原，并记 `pin-takeover` / `pin-takeover-rollback` 事件；原来那家就是最优 → 只借用（`adopt`），不改站点设置，也不写归属记录，因此空闲时不会替它 unpin。
-- 新增事件 `pin-preserved`（保留外部固定时记下渠道与原因）、`pin-adopted`。
-- 注意：被解除的外部固定不会在插件空闲后自动恢复，这是接管的代价。
-
-## 0.6.3 设置页更新
-
-- 切换与等待新增：原路首块等待（默认30秒，1～180）、首块总预算（默认180秒，1～180）、输出后停顿（默认30秒，1～600）、原路快速失败重试（0或1次）。保存后对后续请求生效。
-- 解释输入单价额外门槛和最少站点样本数；删除无参数排序分组及已不参与切换的旧降级、去重设置。
-
-# 0.6.2 发布说明
-
-- 有效首块总预算从 60 秒提高到 180 秒，包含原路重试、换商及新商家响应。原路 30 秒换商触发和首块后的停顿规则保持不变。
-
-# 0.6.1 发布说明
-
-- 启动和手动恢复平台默认：清除受管令牌下全部模型固定记录并回查，保留其他令牌。失败显示恢复中并后台重试。
-- 手动智能路由改为按新请求固定模型，不再提前绑定全部已知模型。
-- 启动确认失败返回明确的 A6_ROUTE_NOT_READY。设置页增加等待模型新请求状态。
-- 38 项测试通过，包含 63 项集成断言；真实账户曾完成受管令牌 7→0 解绑，其他令牌 4→4 保留。尚未验证真实模型响应速度。
-
-## 0.6.0 发布说明
-
-- 新启动的 DSH 默认交给平台选路，健康请求直接发出。自动接管跟踪所有受管会话，空闲后释放插件持有的固定商家。
-- 手动智能路由对当前 DSH 进程生效，设置页可查看各路由的商家、价格、缓存率来源和历史 P50，并可手动恢复平台路由。
-- 从发起模型流开始计算首块有效响应。30 秒无进展触发切换，原路重试、切换和等待新商家共享 60 秒首块预算。已产生有效内容时保留输出。
-- 候选先过价格和质量门槛，再从历史 P50 最低的一半中选择商家。格式异常留下本地证据，供用户自行判断和举报。
-
-## 0.5.1 发布说明
-
-- 固定商家请求携带 `fallbackToSmartRouting`。开启时允许站点在固定商家不可用时自行选路；只有能确认固定渠道的用量才归入该渠道。
-- 已输出内容的请求遇到可恢复故障时，本轮报告错误。默认对可识别的固定渠道记录 `channel-quarantined`，后续选商在隔离期内排除该渠道。`postContentBadTtlMs` 默认 30 分钟，到期后该渠道可重新参与筛选。
-- `events.jsonl` 中的 `boot` 事件记录 `version`、预热路由数量 `prewarmRoutes` 和站点智能兜底开关 `fallbackToSmartRouting`。核验安装时，查看最近一次 `boot` 的 `version` 是否为 `0.5.1`。
+`only` 灏辨槸鏈彃浠舵敞鍐?section 鏃剁敤鐨?`id`銆傛墍浠ユ敞鍐屽埌鍚屼竴涓?list 妲姐€佺敤
+`only: 'a6-failover'` 绮剧‘璁ら鑷繁閭ｄ竴鏍尖€斺€斿埆鐨勮缃」锛堣处鍙枫€佹ā鍨嬨€佹彃浠剁鐞嗏€︼級涓嶅彈褰卞搷锛?娉ㄥ唽澶辫触瀹夸富鑷姩鍥炶惤鍐呯疆榻胯疆鍥炬爣銆?- 鍥炬簮鐢ㄧ珯鐐硅嚜宸辩殑 `https://a6api.vip/ui/new/brand/a6-icon-dark.png`锛堝疄娴?200銆乮mage/png銆?28脳128锛夛紝
+  绔欑偣鎹?logo 鏃惰嚜鍔ㄨ窡闅忥紱dark 澶辫触鎹?light锛岄兘澶辫触鐢?A6 鍦嗙幆鐭㈤噺鍏滃簳锛岀绾夸笉鐮村浘銆?
+### 2) 銆屾墦寮€瀹樼綉銆嶆寜閽?- 鍚庣 `status.plugin.dashboardUrl` 鐢?`defaultControlBase` 鎷?`/console/dashboard`
+  锛堝疄娴嬭鍦板潃 200锛屼笌绔欑偣鎺у埗鍙颁竴鑷达級銆?- `window.open` 鏂版爣绛炬墦寮€锛涜鎷︽埅鏃堕€€鍖栦负鍚屾爣绛捐烦杞€?
+### 3) 绉婚櫎淇濆瓨鎸夐挳锛屾敼瀹岃嚜鍔ㄤ繚瀛?- 瀛楁鏀瑰姩鍚?**800ms 闃叉姈**鑷姩鎻愪氦锛屾爣棰樻梺鐨勭姸鎬佹枃瀛楁樉绀恒€屼繚瀛樹腑鈥?宸茶嚜鍔ㄤ繚瀛樸€嶃€?- 涓轰粈涔堜笉鏄け鐒﹀嵆瀛橈細鏁板瓧妗嗘瘡鏁蹭竴涓瓧绗﹂兘绠楁敼鍔紝澶辩劍浼氭紡鎺夈€屾敼瀹岀洿鎺ュ垏璧般€嶏紱
+  姣忔鎸夐敭閮藉瓨鍙堜細鎶婂崐鎴暟瀛楋紙鎶?0.7 鍒犳垚绌哄啀鎵?0.5锛夊啓杩涢厤缃€?00ms 鍗″湪涓よ€呬箣闂淬€?- **鏍￠獙澶辫触涓嶅啓鐩?*锛氶潪娉曟暟瀛楀彧鍦ㄧ晫闈㈡爣绾紝鑷姩淇濆瓨涓嶄細鎶婂潖鍊艰惤涓嬪幓銆?- 鍚庣 `saveOverrides` 鏈潵灏辨槸澧為噺鍚堝苟锛坄{...current, ...picked}`锛夛紝
+  鎵€浠ヨ嚜鍔ㄤ繚瀛樺彧鎻愪氦鍙樺寲瀛楁涔熶笉浼氫涪鎺夊叾瀹冨凡瀛樼殑鍊笺€?- 淇濈暀銆岄噸璇汇€嶅拰銆屾竻闄ゆ湰鍦拌鐩栥€嶁€斺€斿畠浠笉鏄繚瀛橈紝鏄仮澶嶇被鎿嶄綔銆?
+### 4) 楠岃瘉
+- 鍥炬爣 URL 瀹炴祴鍙姞杞斤細`brand icon loaded: true, natural size: 128脳128`銆?- `/console/dashboard`銆乣/console/token`銆乣/console` 鍧囪繑鍥?200銆?- 鍏ㄥ娴嬭瘯锛歚node --test` **48/48**銆乣self-test` **170/170**銆?
+## 0.10.0 鑳跺泭鏀圭敤绔欑偣鐪熷疄璐﹀崟锛氬疄娴嬪崟浠?+ 瀹樼綉瀵圭収 + 鏈細璇濊姳璐?
+### 1) 瀹樼綉鐪熷疄浠凤細鏀圭敤绔欑偣鑷繁缁存姢鐨勫畼浠?- 绔欑偣鐨?listing 閲屽甫 `official_price`锛屼笌 DeepSeek 鍏竷浠蜂竴鑷达紙flash锛氳緭鍏?0.3 USD/M銆?  缂撳瓨璇?0.06銆佽緭鍑?1.2锛夈€傛彃浠剁洿鎺ヨ瀹冿紝鍐嶄箻绔欑偣姹囩巼锛屽緱鍒?`楼2.19 / 楼0.44 / 楼8.76` 姣忕櫨涓?tok銆?- 鍘熸潵鐨勩€屽畼缃戝姣斻€嶆槸鎷垮€欓€夎〃鐨勫畼浠蜂及绠楋紱鐜板湪鏈夊疄娴嬫棩蹇楁椂锛屽崟浠峰拰瀹樼綉浠?*鏉ヨ嚜鍚屼竴鏉＄湡瀹炶姹?*锛?  姣斾緥鏄悓涓€鍙ｅ緞鐩搁櫎锛屼笉鍐嶆槸涓や釜鏉ユ簮鎷煎嚭鏉ャ€?
+### 2) 鍗曚环鏀逛负銆岀珯鐐硅皟鐢ㄦ棩蹇楀疄娴嬨€?鏂板 `lib/ledger.js`锛岃 `/api/log/self`锛?- **鍗曚环**鐢?`marketplace_price_input_micros`锛堟瘡鐧句竾 tok 鐨勭櫨涓囧垎涔嬩竴缇庡厓锛夋姌绠楋紝
+  鍙栨渶杩?8 鏉′腑浣嶆暟鎶楀櫔銆?- **閲戦**鐢?`quota`鈥斺€旈偅鏄珯鐐?*宸茬粡鎵ｆ帀鐨?*閽憋紝涓嶆槸浼扮畻銆?- 鎹㈢畻 `1 USD = 500000 quota`锛岀敤 398 鏉＄湡瀹炴棩蹇楅獙璇侊細鍘绘帀鍦版澘浠疯ˉ璐村悗
+  銆屽疄闄?quota 梅 鐞嗚 quota銆? **1.000**锛岀簿纭垚绔嬶紱姹囩巼鍙栫珯鐐硅嚜鎶?`usd_exchange_rate = 7.3`銆?
+瀹炴祴纭鐨勪袱涓潙锛堝凡鍐欒繘浠ｇ爜娉ㄩ噴锛夛細
+- `channel_ratio_cny` **涓嶆槸浠锋牸**锛屾槸鐩稿瀹樼綉鐨勫€嶇巼
+  锛?765 / 300000 = 0.005883锛屼笌璇ュ瓧娈靛€煎畬鍏ㄧ浉鍚岋級銆?- 67/398 鏉¤姹傝Е鍙?`model-minimum-charge-v1` 鍦版澘浠凤細鐪熷疄鎸夐噺鍙€?1 quota锛岀珯鐐规墸 5銆?  鎵€浠ャ€屽崟浠?脳 token銆嶆案杩滅畻涓嶅噯锛屽繀椤昏瀹炴墸銆?
+### 3) 鑳跺泭鏂板銆屾湰浼氳瘽宸茶姳璐广€?- 鍚姩鏃惰涓€涓棩蹇?id 鍩虹嚎锛屼箣鍚庡彧绱姣斿畠鏂扮殑璁板綍锛屽緱鍒版湰娆¤繍琛岀殑瀹炴墸閲戦銆?- 鑳跺泭鏂囨湰浠?`楼0.0129/M 路 瀹樼綉 7%` 鍙樻垚
+  `楼0.107/M 路 瀹樼綉9.8% 路 鏈細璇?楼0.0432`锛堜笁涓暟瀛楀悇鑷嫭绔嬶紝缂哄摢涓氨涓嶆樉绀哄摢涓級銆?- 鎮仠缁欏嚭瀹屾暣璐︼細鍗曚环鏉ユ簮涓庢牱鏈暟銆佽緭鍏?杈撳嚭/缂撳瓨璇讳笁妗ｅ崟浠枫€佸畼缃戝悓椤逛环銆佸湴鏉夸笂娴瘮渚嬨€?  浼氳瘽璇锋眰鏁颁笌 token 鏄庣粏銆佹姌鍚堟贩鍚堝崟浠枫€佺珯鐐规眹鐜囥€?
+瀹炴祴绀轰緥锛堢湡瀹炴棩蹇?398 鏉★級锛氬悓鏍疯繖鎵?token 璧板畼缃戣 **楼45.81**锛岀珯鐐瑰疄鎵?**楼1.65**锛岀渷 96.4%銆?
+### 4) 涓嶆嫋鎱㈣緭鍏ユ
+璐﹀崟鎸夐渶鍒锋柊浣?*涓嶈璇锋眰绛夊畠**锛氬厛鐢ㄤ笂娆＄紦瀛樺洖涓€鐗堬紙鍓嶇鐓ф棫杞锛夛紝鍚庡彴鍐嶈ˉ涓€娆°€?鏃ュ織鎺ュ彛姝ｅ父 3 绉掑唴杩斿洖锛岀珯鐐规參鏃朵篃涓嶄細鍗′綇鎵撳瓧銆?
+### 5) 娴嬭瘯
+- 鏂板 `scripts/ledger-test.mjs` 8 椤癸紝鐢ㄧ湡瀹炴棩蹇楃殑瀛楁缁撴瀯鏂█鎹㈢畻锛堝惈 `channel_ratio` 鏄€嶇巼杩欐潯锛夈€?- 鍏ㄥ锛歚node --test` **48/48**銆乣self-test` **170/170**銆?
+## 0.9.1 鎾ら攢 0.9.0 鐨勭瓥鐣ユ寔涔呭寲锛氶噸鍚嵆鍥炲埌骞冲彴榛樿
+
+鎸夌敤鎴疯姹傝繕鍘燂細**閲嶅惎 DSH 鍚庡氨鏄钩鍙伴粯璁ょ瓥鐣?*銆?
+- 绉婚櫎 `store.policyMode()` / `setPolicyMode()` 涓?`loadPolicy()`锛岀瓥鐣ラ噸鏂板彧瀛樺湪鍐呭瓨閲岋紝
+  鍚姩蹇呬负 `platform`銆?- `startRecovery()` 鎭㈠鎴愭棤鏉′欢娓呰处锛氭瘡娆″惎鍔ㄩ兘鎶婅浠ょ墝涓嬮仐鐣欑殑鍥哄畾鍟嗗娓呮帀锛?  璁╁钩鍙拌矾鐢变粠骞插噣鐘舵€佸紑濮嬨€俙beginRequest()` 鍚屾牱鎭㈠鏃犳潯浠?`ensurePlatform()`銆?- 淇濈暀 0.9.0 閲屽敮涓€鐪熸鐨勬敼杩涳細`setStrategy('platform')` 娓呯悊澶辫触鏃朵笉璋庢姤銆屽凡鎭㈠銆嶏紝
+  鑰屾槸鎶?`owned` 鍥炲～ `pendingRestore` 缁х画鎷﹁姹傚苟鎶涢敊銆?- 璁剧疆椤垫枃妗堟敼涓恒€岄噸鍚?DSH 鍚庝竴瀹氬洖鍒拌繖涓姸鎬併€嶃€屾櫤鑳借矾鐢卞彧鍦ㄦ湰娆¤繍琛屾湁鏁堛€嶃€?- 娴嬭瘯锛歴elf-test 170 椤广€乣node --test` 40/40锛? 鏉＄敤渚嬫寜鏂版棫璇箟涓ゅ害鏀瑰啓鐨勯儴鍒嗗凡
+  杩樺師涓恒€屽惎鍔ㄦ竻鐞嗐€嶇殑鏂█锛屽叾涓竴鏉″彧鏀惧涓恒€屾渶缁堟竻骞插噣銆嶈€岄潪銆屾伆濂芥竻 1 娆°€嶃€?- **淇濈暀**锛氳矾鐢卞崱缃戞牸銆佷环鏍艰兌鍥娿€乣switchSeq` 鍗虫椂鍒锋柊锛屽潎涓嶅彈鏈鎾ら攢褰卞搷銆?
+## 0.9.0 骞冲彴榛樿灏辨槸骞冲彴榛樿锛氭彃浠朵笉鍐嶈嚜鍔ㄦ帴绠?
+- **鍚姩涓嶅啀鍔ㄥ钩鍙?*锛歚startRecovery()` 鍦ㄥ钩鍙伴粯璁ゆā寮忎笅浠€涔堥兘涓嶅仛鈥斺€斾笉閬嶅巻浠ょ墝銆佷笉 `listPins`銆?  涓?`unpin`銆備互鍓嶅畠鏃犳潯浠惰窇 `ensurePlatform()` 鎶婁护鐗屼笅**鎵€鏈?*鍥哄畾鍟嗗娓呮帀锛堝寘鎷綘鍦ㄦ帶鍒跺彴
+  鑷繁 pin 鐨勬笭閬擄級锛岃繖鏄€屾彃浠堕粯璁ゅ湪鍒囧钩鍙扮瓥鐣ャ€嶇殑鏍规簮銆傜幇鍦ㄧ殑杈圭晫锛氬彧鏈夋湰鎻掍欢鍐欎笅鐨?pin
+  锛坄ownedPins`锛変細琚綊杩橈紝鍒汉鐨勪竴姒備笉纰般€?- **`beginRequest` 鍚屾牱鏀跺彛**锛歚manual=false` 鏃朵笉鍐嶈皟 `ensurePlatform()`锛屽彧鍋氥€岃繕鑷繁鐨勮处銆嶃€?  骞冲彴榛樿妯″紡涓嬩竴娆℃帶鍒堕潰璇锋眰閮戒笉鍙戙€?- **绛栫暐钀界洏**锛氭柊澧?`store.policyMode()` / `setPolicyMode()`锛岄€夋嫨瀛樿繘 `state.json`銆?  浠ュ墠绛栫暐鍙椿鍦ㄥ唴瀛橀噷锛岄噸鍚繀鐒跺洖鍒?platform锛岃€屽惎鍔ㄦ竻鐞嗗張鍚屾椂鍦ㄥ姩骞冲彴鈥斺€斾袱鑰呭彔鍦ㄤ竴璧?  鎵嶅儚銆岄粯璁ゆ帴绠°€嶃€傜幇鍦ㄩ噸鍚寜浣犳渶鍚庝竴娆℃槑纭殑閫夋嫨鎭㈠锛岄粯璁?`platform`銆?- **鏄惧紡鍒囨崲浠嶇劧瀹屾暣娓呯悊**锛歚setStrategy('platform')` 璧?`startRecovery([], { force: true })`锛?  璇ユ竻鐨勭収娓咃紱娓呬笉鎺夊氨鎶涢敊骞舵妸 `owned` 濉炲洖 `pendingRestore`锛岀户缁嫤鍙楀奖鍝嶈姹傗€斺€?  涓嶄細璋庢姤銆屽凡鎭㈠銆嶇劧鍚庡甫鐫€鏃?pin 闈欓粯璺戙€?- 璁剧疆椤靛湪骞冲彴榛樿涓嬫槑鍐欍€屾彃浠朵笉鍔ㄥ钩鍙扮殑鍥哄畾鍟嗗锛屼篃涓嶈嚜鍔ㄩ€夊晢銆嶏紱鏅鸿兘璺敱涓嬫槑鍐?  銆屽凡璁颁綇锛岄噸鍚悗浠嶇敓鏁堛€嶃€?- 娴嬭瘯锛歴elf-test 177 椤癸紙鏂板 6 椤圭瓥鐣ヨ惤鐩橈級銆乣node --test` 40/40锛屽叾涓?4 鏉℃棫鐢ㄤ緥鎸夋柊璇箟
+  閲嶅啓鈥斺€斿畠浠師鏈柇瑷€銆屽惎鍔ㄦ竻鐞?2 娆℃帶鍒堕潰璇锋眰銆嶏紝鐜板湪鍙嶈繃鏉ユ柇瑷€銆屽惎鍔?0 娆°€嶃€?
+## 0.8.9 鎹㈠晢鍚庤兌鍥婄珛鍒昏窡鐫€鍙?
+鍥炵瓟銆屼腑閫旀櫤鑳借矾鐢辨崲鍟嗗锛岃兌鍥婁細璺熺潃鍙樺悧銆嶏細浼氾紝浣?0.8.8 鏈変袱澶勪笉鍒颁綅锛屽凡淇€?
+- 寤惰繜锛氬師鏉ュ彧闈?20 绉掕疆璇紝鎹㈠畬鍟嗘渶闀胯绛?20 绉掕兌鍥婃墠鏇存柊銆傛柊澧?`switcher.switchSeq()`锛堟崲鍟嗗崟璋冭鏁帮紝
+  adopt / 鑷姩 pin / 鎵嬪姩閫夊晢涓夊鑷锛夛紝`/a6-failover/price` 甯︿笂瀹冿紱鍓嶇鍙戠幇鍊煎彉浜嗙珛鍒婚噸鎷夛紝
+  骞跺湪 1.2 绉掑悗鍐嶈ˉ涓€娆★紝璁┿€岀墝宸茬粡缈诲埌涓嬩竴瀹躲€嶅悗鑳跺泭灏藉揩鏀舵暃銆?0 绉掕疆璇㈤€€鍖栦负绾厹搴曘€?- 璇箟锛氭崲鍟嗗彧瀵?*涓嬩竴杞?*鐢熸晥锛屾鍦ㄨ窇鐨勮繖涓€杞粛鍦ㄦ棫鍟嗗涓娿€傝兌鍥婃偓鍋滅幇鍦ㄥ啓銆屼笅涓€杞皢鎵?#娓犻亾銆嶏紝
+  骞跺湪姝ゅ埢鏈夎姹傚湪璺戞椂琛ヤ竴鍙ャ€屾湰杞姹傚凡鍦ㄦ棫鍟嗗涓婃墽琛屻€嶏紝閬垮厤鎶婃柊浠风湅鎴愭湰杞疄闄呰姳璐广€?- 娴嬭瘯锛歴elf-test 170 椤广€乶ode --test 40/40銆佺紪鐮佹鏌ュ叏缁匡紱`switchSeq` 涓変釜鑷鐐逛笌瀵煎嚭宸查潤鎬佹牎楠屻€?
+## 0.8.8 杈撳叆妗嗕环鏍艰兌鍥婏細閫変腑 a6 妯″瀷灏辨樉绀恒€屾瘮瀹樼綉渚垮疁澶氬皯銆?
+- 鏂板 `conversation.input.right`锛坙ist 妲斤紝鍔犳€э級璐＄尞锛氶€変腑鍙楃 a6 妯″瀷鏃讹紝鍦ㄥ彂閫佹寜閽乏渚ф樉绀轰竴鏋氳兌鍥?  `楼0.0129/M 路 瀹樼綉 7%`锛岀豢鑹?姣斿畼缃戜究瀹溿€佹鑹?姣斿畼缃戣吹锛涙偓鍋滄樉绀烘笭閬撱€佸畼缃戝悓鐢ㄩ噺浠枫€佺紦瀛樺懡涓笌鏄惁鍙槸鍊欓€夊弬鑰冦€?- 涓嶆姠 `conversation.input.model.label`锛氶偅鏄?single 妲斤紝dsh-connect-workbuddy 宸茬敤 priority -105 鍗犵敤锛?  鎶㈣繃鍘讳細鎶婂畠椤舵帀銆俵ist 妲戒袱杈瑰叡瀛樸€?- 鏂扮鐐?`/a6-failover/price?provider=&model=`锛氬彧鍥炶繖涓ā鍨嬬殑鎴愭湰/瀹樼綉浠?姣斾緥/缂撳瓨/寤惰繜鍑犱釜鏁帮紝
+  20 绉掕疆璇紱涓嶅鐢ㄦ暣鍖?`/a6-failover/status`锛堝嚑鐧?KB锛屼細鎷栨參杈撳叆锛夈€?- 闈炲彈绠℃ā鍨嬨€佹彃浠跺仠鐢ㄣ€佸彇涓嶅埌浠锋牸鏃舵暣鍧椾笉娓叉煋锛屼笉鍗犱綅涔熶笉鎶ラ敊銆?- 淇锛氳兌鍥婁箣鍓嶆暣鍧椾笉娓叉煋銆俙conversation.input.right` 鏄?list 妲斤紝ownerProps 涓虹┖瀵硅薄锛堜笉浼?  provider/model锛夛紝缁勪欢绗竴琛屽氨鎷垮埌 undefined 鐩存帴杩斿洖 null锛沗modelSelection` 涔熶笉鏄毚闇茬粰鎻掍欢鐨?  鍏紑鎶曞奖銆傜幇鍦ㄦ敼涓鸿妯″瀷閫夋嫨鍣ㄥ湪 trigger 涓婂０鏄庣殑 `data-provider-id` / `data-model-id`
+  锛坢odel-selection README 鏂囨。鍖栫殑瀹氫綅鏂瑰紡锛夛紝骞剁敤 `role="menu/dialog/listbox/aria-modal"` 鎺掗櫎
+  鑿滃崟閲屽悓鍚嶅睘鎬х殑閫夐」琛岋紝鑿滃崟鎵撳紑鏃朵笉浼氳璇汇€?- 娴嬭瘯锛歴elf-test 170 椤广€乶ode --test 40/40銆佺紪鐮佹鏌ュ叏缁裤€?
+## 0.8.7 鎸夌湡瀹炶处鍗曟瘮浠凤細姣斿畼缃戣吹灏变笉閫?
+鐩爣鍙湁涓€涓€斺€?*鍙敤姣斿畼缃戜究瀹滅殑鍟嗗**銆?.8.6 涔嬪墠鐨勯棬妲涘叏闈犮€屽亣璁惧懡涓巼 脳 鎶ヤ环銆嶄及绠楋細
+鏂板晢瀹舵寜 20% 鍛戒腑鐜囩寽锛岃€佸晢瀹舵寜瀹炴祴鍛戒腑鐜囨帹銆備及绠椾竴鏃︿箰瑙傦紙鐪熷疄杈撳嚭鍗犳瘮杩滈珮浜?3%銆?涓婃父缂撳瓨鏍规湰娌″懡涓級锛岀湅璧锋潵 0.5 鍊嶅畼缃戜环鐨勫晢瀹讹紝鏈堝簳璐﹀崟浼氭瘮瀹樼綉杩樿吹銆?
+- 鏂板**瀹炴祴鐪熷疄鎴愭湰姣?* `actualRatio`锛坧ricing.actualCostRatio锛夛細鎷胯繖鍙版満鍣ㄧ湡鐨勬墦鍑哄幓鐨?  token 鍒嗗竷锛堢紦瀛樿 / 缂撳瓨鍐?/ 鏈懡涓緭鍏?/ 杈撳嚭锛夊垎鍒箻鍟嗗鎶ヤ环涓庡畼鏂规姤浠凤紝鐩存帴姣斾竴娆°€?  闆跺亣璁锯€斺€斿懡涓巼銆佽緭鍑烘瘮閮芥槸璇锋眰鑷繁闀垮嚭鏉ョ殑锛屼及绠楁槸鍙兘閿欑殑锛岃处鍗曚笉浼氥€?- 闂ㄦ缁熶竴鍚冭繖涓彛寰勶細`classifyListing` 涓?`refreshCandidateCache` 鍦ㄦ牱鏈鏃舵寜 `actualRatio`
+  鍒?`maxEffectiveRatio`锛岃秴绾垮綋鍦哄墧闄わ紙reason=`actual-over-70pct`锛夛紱鏍锋湰涓嶈冻锛堥粯璁?<3 娆★級
+  鎵嶉€€鍥炰及绠楋紝缁濅笉涓€涓ゆ璇锋眰缁欐柊鍟嗗瀹氱姜銆?- 鏂板**缁濆绾㈢嚎** `requireBelowOfficial`锛堥粯璁ゅ紑锛夛細鏃犺 `maxEffectiveRatio` 琚皟澶氭澗锛?  閮戒笉閫夋垚鏈?鈮?瀹樼綉鐨勫晢瀹讹紱`officialCeilingRatio`锛堥粯璁?1锛夊彲涓庨棬妲涘彇鏇翠弗鑰呫€?- 鎵撳垎鏀逛负**瀹炴祴浼樺厛**锛氭湁 `actualRatio` 灏辩敤瀹冨仛鎴愭湰椤癸紝娌℃湁鎵嶇敤浼扮畻 `effRatio`锛?  鏈疄娴嬪晢瀹堕澶栦箻 `unmeasuredCostPenalty`锛堥粯璁?10%锛夛紝鎶娿€岀湅璧锋潵渚垮疁銆嶆帓鍒般€屽凡缁忚瘉鏄庝究瀹溿€嶅悗闈€?- state 鐨?usage 缁熻澶氬甫 `cacheRead / cacheWrite / uncachedInput / output` 鍘熷 token 鏄庣粏锛?  鍛戒腑鐜囦笌鎴愭湰鍏辩敤鍚屼竴浠芥暟鎹紝涓嶅啀闈犲懡涓巼鍙嶆帹銆?- 閰嶇疆/璁剧疆鎸佷箙鍖?鐘舵€佹帴鍙ｅ悓姝ワ細`requireBelowOfficial`銆乣officialCeilingRatio`銆?  `actualCostMinSamples`銆乣unmeasuredCostPenalty`锛岃缃〉鍙銆?- 璁剧疆椤点€屽綋鍓嶈矾鐢辩瓥鐣ャ€嶆敼鎴愬崱鐗囩綉鏍硷紙`auto-fill minmax(290px,1fr)`锛屼竴琛岃嚦灏戜袱鍒楋級锛?  姣忔潯璺敱鍙暀妯″瀷鍚嶃€佸晢瀹?娓犻亾銆佹垚鏈€佺紦瀛樸€佸欢杩熴€侀€熷害鍏」锛屾寜閽缉鎴愩€岄€夋渶浣?/ 鎹竴瀹躲€嶃€?- 鎴愭湰琛屽苟鎺掓樉绀?*棰勪及瀹樼綉鎴愭湰**锛歚楼0.028 / 瀹樼綉 楼0.100锛?8%锛塦锛屼竴鐪肩湅鍑烘瘮瀹樼綉渚垮疁澶氬皯锛?  鑰佸揩鐓х己瀹樻柟鎶樼畻浠锋椂鎸夊揩鐓т环鏍艰ˉ绠楋紝涓嶅繀绛夐噸鏂版媺琛ㄣ€?- 娴嬭瘯锛歴elf-test 170 椤癸紙鏂板 14 椤癸細璐﹀崟鍙ｅ緞瓒呯嚎鍓旈櫎銆佹牱鏈笉瓒充笉鍒ゃ€佸埛鏂版椂鍓旈櫎銆?  绾㈢嚎鍏滃簳銆佹湭瀹炴祴鎯╃綒缈昏浆鎺掑簭锛夈€乶ode --test 40/40銆佺紪鐮佹鏌ュ叏缁裤€?
+## 0.8.6 宸ュ叿鏁伴噺瓒呴檺 400 涔熷厑璁告崲鍟?
+- 鐜拌薄锛氳姹傛惡甯?342 涓伐鍏峰０鏄庢椂锛屾煇浜涘晢瀹朵笂娓歌繑鍥?400銆孋hat tools carries 342 declarations; the limit is 256銆嶏紝鎻掍欢褰撴垚姘镐箙閿欒鐩存帴鍒ゅけ璐ャ€?- 璺ㄥ晢瀹跺疄娴嬶細鍚屾牱 342 宸ュ叿璇锋眰锛屽綋鍓嶅晢瀹?400锛屾崲 ch5795/5276/7440/7429 鍏ㄩ儴 200鈥斺€旀槸閮ㄥ垎鍟嗗鐨勪笂娓搁檺鍒讹紝鎹㈠晢鍙粫寮€锛屽苟闈炴ā鍨嬮€氱敤纭檺鍒躲€?- 淇锛歴tream-guard.js 鏂板 isToolLimitFacts 璇嗗埆銆宼ools ... declarations ... limit N銆嶅瓧鏍凤紝鍒や负鍙崲鍟嗐€侀潪姘镐箙銆佺珛鍗虫崲鍟嗭紙reason=merchant-tool-limit锛夛紱鍙尮閰嶆槑纭殑涓婇檺閿欒锛岄伩鍏嶆妸鐪熸鐨勮姹傛牸寮忛敊璇鍒ゃ€?- 娴嬭瘯锛歴elf-test 156 椤癸紙鏂板 4 椤瑰伐鍏疯秴闄愭柇瑷€锛夈€乶ode --test 41/41銆佺紪鐮佹鏌ュ叏缁裤€?
+## 0.8.5 杈撳嚭鍚庡崱浣忔椂鎹㈠晢缁х画褰撳墠浠诲姟
+
+- 鐜拌薄锛氬晢瀹惰緭鍑轰竴娈垫鏂囧悗鍋滄粸锛坄A6_STREAM_STALL`锛宲ost-output stall锛夛紝鎻掍欢铏介殧绂讳簡闂鍟嗗骞朵负涓嬩竴杞粦浜嗘柊鍟嗗锛屼絾褰撳墠杞鍒ゅけ璐ャ€佽鐢ㄦ埛鎵嬪姩閲嶅彂銆?- 鏍瑰洜锛歚stream-guard.js` 鐨?`classifyFailure` 瀵?`sawVisible`锛堝凡鏈夎緭鍑猴級涓€寰?`retryable=false`鈥斺€旀湰鏄槻姝㈤噸鏀鹃噸澶嶆墽琛屽伐鍏疯皟鐢ㄥ壇浣滅敤锛屼絾鎶?绾枃鏈悗鍗′綇"涔熻浼や簡銆?- 淇锛氳窡韪湰娆℃祦鏄惁鍑虹幇杩囧伐鍏疯皟鐢ㄥ潡锛坄sawToolCall`锛夈€俙A6_STREAM_STALL` 涓斿凡鏈夎緭鍑轰絾**鏃犲伐鍏疯皟鐢?*鏃讹紝鍒や负鍙噸璇曚笖 `switchImmediately=true`锛堝悓涓€瀹跺凡鍗★紝鍘熻矾閲嶈瘯鏃犳剰涔夛紝鐩存帴鎹㈠晢閲嶆斁褰撳墠杞級锛涘嚭鐜拌繃宸ュ叿璋冪敤鍒欎繚鎸佷笉鍙噸璇曪紝闃叉閲嶅鍓綔鐢ㄣ€?- 鏃ュ織瀹炶瘉锛歝h5565 stall 鈫?闅旂 鈫?鎹㈠埌 ch7394锛? 绉掞級锛屼絾褰撳墠杞粛鎶涢敊锛涗慨澶嶅悗杩欑被绾枃鏈?stall 鍦ㄥ綋鍓嶈疆鎹㈠晢閲嶆斁缁х画浠诲姟銆?- 娴嬭瘯锛歡uard-test 鏂板 2 椤癸紙绾枃鏈?stall 鎹㈠晢閲嶆斁 / 甯﹀伐鍏?stall 涓嶉噸鏀撅級锛泂elf-test銆乶ode --test銆佺紪鐮佹鏌ュ叏缁裤€?
+## 0.8.4 鐢熸垚閫熷害瀹炴祴 + 寤惰繜瀛楁鏀瑰悕
+
+- **鏂板銆岀敓鎴愰€熷害銆?*锛坱oken/绉掞級锛氬彇鑷湰鏈烘瘡娆＄湡瀹炶姹傜殑 `usage.outputTokens` 闄や互銆岄涓彲瑙佸瓧鍒版祦缁撴潫銆嶇殑姣鏁般€?  - 鍙畻棣栧潡涔嬪悗閭ｄ竴娈碉細棣栧潡寤惰繜鏄帓闃熶笌鍐峰惎鍔紝鍜屽悙瀛楀揩鎱㈡槸涓や欢浜嬶紝娣峰湪涓€璧蜂細璁╅鍧楀揩鐨勫晢瀹舵樉寰椾篃蹇€?  - 鑰楁椂 < 200 ms 鐨勬牱鏈洿鎺ヤ涪寮冿紝閬垮厤鍒嗘瘝琚鏃剁簿搴︽斁澶с€?  - 澶氱瑪鏍锋湰鎸夈€屾€昏緭鍑?token / 鎬昏€楁椂銆嶆姌绠楋紝涓嶆槸鍚勭瑪閫熷害姹傚钩鍧囷紱涓庡懡涓巼鍏辩敤涓夊ぉ鍗婅“鏈熻“鍑忥紝姣斿€间笉鍙楄“鍑忓奖鍝嶃€?  - 绔欑偣渚ф病鏈変换浣曞悶鍚愬瓧娈碉紙82 涓?listing 瀛楁閫愪釜鏍稿杩囷級锛屾墍浠ュ彧鏄剧ず鏈満瀹炴祴锛屾病鏈夊疄娴嬪氨鏄剧ず銆屾殏鏃犮€嶏紝涓嶆嬁 p50 鍙嶆帹銆?- **寤惰繜鏄剧ず鏀瑰悕骞剁簿绠€**锛氳缃〉姣忔潯璺敱鍘熸潵鏄剧ず銆屽€欓€夊欢杩?P50銆嶅拰銆屾墦鍒嗙敤寤惰繜銆嶄袱琛岋紝鐜板悎骞朵负涓€琛屻€岄瀛楀欢杩熴€嶏紱鍟嗗琛ㄥ師鏉ョ殑 `p50` 鍒楁崲鎴愩€岄瀛楀欢杩熴€嶃€岀敓鎴愰€熷害銆嶄袱鍒椼€?- 鍟嗗琛ㄦ柊澧炲垪鍚庝粛鍙椼€岀紦瀛樺墠 N 瀹躲€嶉檺鍒讹紝涓嶉澶栨媺琛ㄣ€?- 娴嬭瘯锛歴elf-test 152 椤癸紙鏂板 10 椤圭敓鎴愰€熷害鏂█锛夈€乶ode --test 42/42 鍏ㄧ豢銆?
+## 0.8.3 鏂板銆屾崲涓€瀹躲€嶆寜閽紙鎸夋帓搴忎緷娆″垏鎹級
+
+- 姣忔潯璺敱鍦ㄣ€岄€夋渶浣冲晢瀹躲€嶆梺鏂板銆屾崲涓€瀹躲€嶆寜閽€?  - **閫夋渶浣冲晢瀹?*锛?force 閲嶆帓鍊欓€夎〃锛屽浐瀹氭帓搴忓揩鐓э紝浠庣 1 瀹跺紑濮嬶紙`mode=reset`锛夈€?  - **鎹竴瀹?*锛氭部鍒氬浐瀹氱殑鎺掑簭蹇収渚濇鍙栫 2/3/4鈥?瀹讹紝璺宠繃宸插け鏁堟笭閬擄紝鍒版湯灏惧悗閲嶆柊鎺掑簭浠庡ご鏉ワ紙`mode=next`锛夈€?- 鎽樿鏄剧ず銆岀 N/M 瀹躲€嶅簭鍙凤紱鍚庣 `selectBest` 鍔?`mode` 鍙傛暟涓?`manualOrder` 鍐呭瓨鎬侊紙閲嶅惎鍚庤嚜鍔ㄩ檷绾т负 reset锛夈€?- endpoint `/a6-failover/select-best` 鎺ュ彈 `mode: reset|next`锛涘浐瀹氬け璐ヤ細鍥為€€搴忓彿锛屼笉鐣欏崐鏉¤处鏈€?- 娴嬭瘯锛歴elf-test 142 椤癸紙鏂板 5 椤瑰簭鍙烽€昏緫锛夈€乶ode --test 41/41 鍏ㄧ豢銆?
+## 0.8.2 璁剧疆椤垫潈閲嶆敼鐢ㄦ粦鏉?
+- 鎴愭湰/鍙潬鎬?寤惰繜涓変釜鏉冮噸瀛楁浠庣函鏁板瓧杈撳叆妗嗘敼鎴?*婊戞潯 + 鏁板€艰緭鍏ユ**锛氭粦鏉¤寖鍥?0~200銆佹闀?5锛屽彲鎷栧姩蹇€熻皟锛屼篃鍙湪鏃佽竟杈撳叆妗嗗～绮剧‘鍊硷紙鏍￠獙涓婇檺鏀惧鍒?0~1000锛夈€?- `Field` 缁勪欢鏂板 `slider` 绫诲瀷锛涗繚瀛樻牎楠屼笌 numeric 瀛楁鍒濆鍖栧悓姝ュ吋瀹?slider銆傚叾浣欏弬鏁拌緭鍏ユ柟寮忎笉鍙樸€?- 娴嬭瘯锛歴elf-test 137 椤广€乶ode --test 41/41 鍏ㄧ豢銆?
+## 0.8.1 缁熶竴闂ㄦ涓庢墦鍒嗙殑鎴愭湰鍙ｅ緞
+
+瑙ｅ喅銆屾垚鏈潈閲?90 鍗撮€夊嚭 effRatio 瓒呴棬妲涚殑璐靛晢瀹躲€嶃€?
+- **鏍瑰洜**锛氶棬妲涘鏈疄娴嬪晢瀹剁敤銆屽畼缃戝悓绛夊懡涓巼銆嶇殑鏍囦环鍊嶇巼鍒わ紙濡?0.23 閫氳繃锛夛紝鎵撳垎鍗寸敤鐪熷疄鎴愭湰鍊嶇巼 effRatio锛?.37 鎺掑墠闈級鈥斺€斾袱涓彛寰勪笉涓€鑷达紝瓒呯嚎鍟嗗婕忚繘鍊欓€夎〃銆傚疄娴嬪€欓€?59 瀹堕噷鏈?13 瀹?effRatio>0.7銆?- **淇**锛?  - `selector.js` 闂ㄦ缁熶竴鐢?`priced.ratio`锛坋ffRatio锛夛紝鍒犳帀 headline 鍙屽彛寰勯€昏緫锛涜秴 `maxEffectiveRatio` 鐩存帴鍓旈櫎銆?  - `config.js` 鐨?`unmeasuredMerchantCacheHitRate` 榛樿 0 鈫?0.2锛堢敤鎴峰湪鐢ㄥ€硷級锛屾湭瀹炴祴鍟嗗鎸?20% 鍛戒腑鐜囦及绠楃湡瀹炴垚鏈紝涓嶅啀鎸?0 鍛戒腑鐜囨偛瑙傚垽姝汇€傞棬妲涗笌鎵撳垎鍚屼竴鍩哄噯銆?  - `status.js` 澧炲姞灞曠ず璇ュ亣璁惧€笺€?- **楠屾敹**锛氱湡瀹炵珯鐐?deepseek-v4.1-flash 鍊欓€夎〃涓?effRatio>0.7 鐨勫晢瀹朵粠 13 瀹堕檷鍒?0 瀹讹紱鐢ㄦ埛 config.json 璇ラ敭鍚屾鏀逛负 0.2锛堝浠?`.pre-gate-fix-bak`锛夈€?- 娴嬭瘯锛歴elf-test 137 椤广€乶ode --test 41/41 鍏ㄧ豢锛堟洿鏂颁簡 4 澶勫洜鍙ｅ緞鍙樺寲澶辨晥鐨?fixture锛夈€?
+## 0.8.0 鎵嬪姩閫夋渶浣冲晢瀹?+ 璁剧疆椤电洿瑙傚睍绀?
+- 鏂板璁剧疆椤点€岄€夋渶浣冲晢瀹躲€嶆寜閽細姣忔潯宸茬鐞嗙殑璺敱鏃佺偣鍑诲悗锛屾寜褰撳墠鍊欓€夎〃锛堢湡瀹炴垚鏈?鎴愬姛鐜?寤惰繜鎵撳垎锛夊彇绗竴鍚嶏紝鎺掗櫎褰撳墠鍥哄畾鍟嗗锛岀洿鎺ュ浐瀹氳繃鍘诲苟鍥炴煡纭锛?~2 绉掑畬鎴愩€?- 鍚庣鏂板 `/a6-failover/select-best`锛圥OST锛宐ody: provider/model锛夛細`switcher.selectBest()` 澶嶇敤鐜版湁閫夊晢涓庤处鏈満鍒讹紱澶辫触鏃舵竻鐞嗚处鏈€佷笉姹℃煋绔欑偣 pin銆?- UI 姣忔潯璺敱鐨勬憳瑕佺洿鎺ユ樉绀恒€屽綋鍓?#娓犻亾ID銆嶏紝灞曞紑鍙鍟嗗/娓犻亾銆侀璁℃垚鏈€佺紦瀛樺懡涓巼銆佸欢杩燂紝閫夊畬绔嬪嵆鍒锋柊鐘舵€併€?- 绔埌绔疄娴嬶細閫変腑 ch7274 骞惰繑鍥炲畬鏁翠环鏍?缂撳瓨/寤惰繜淇℃伅锛屾祴璇曞悗宸叉仮澶嶅師鍥哄畾鍟嗗銆?- 娴嬭瘯浠嶅叏缁匡細self-test 136 椤广€乶ode --test 41/41銆佺紪鐮佹鏌ラ€氳繃銆?
+## 0.7.9 鍟嗗闈炴爣鍑嗘牸寮忛敊璇紙reasoning_content锛夊厑璁告崲鍟?
+- **鑳屾櫙**锛氭煇浜涗腑杞珯涓婃父涓嶆槸鏍囧噯 OpenAI 鏍煎紡鈥斺€旀€濊€冩ā寮?+ 宸ュ叿璋冪敤鏃讹紝寮哄埗瑕佹眰鍘嗗彶 assistant 娑堟伅甯?`reasoning_content`锛堟爣鍑嗘牸寮忎笉闇€瑕侊級銆傝法鍟嗗瀹炴祴锛氬悓涓€鏍囧噯璇锋眰鍦?1764/6940/7030 杩斿洖 200锛屽彧鏈?5927 杩斿洖 400 `invalid_request`銆?- **淇**锛歚stream-guard.js` 鐨?`failureFacts` 鐜板湪鎶?`reason`/`upstream_message`/`detail` 绛夊瓧娈典篃绾冲叆閿欒鏂囨湰锛沗classifyFailure` 鏂板绮剧‘璇嗗埆鈥斺€擿INVALID_REQUEST`/4xx 涓旈敊璇枃鏈惈 `reasoning_content` + `required/missing/缂哄皯/蹇呭～`锛屽垽涓哄彲鎹㈠晢锛坄switchImmediately`锛夛紝涓嶅啀褰撴案涔呴敊璇斁琛屻€傚叾瀹?4xx锛圓UTH/QUOTA/MODEL_NOT_FOUND 绛夛級淇濇寔 permanent銆?- 杩欐牱閬囧埌 5927 杩欑被"鏍煎紡鎸戝墧"鐨勫晢瀹朵細鑷姩鎹㈠埌鍏煎鐨勫晢瀹讹紝鏃犻渶鏀硅姹備綋銆?- 娴嬭瘯锛歴elf-test 136 椤癸紙鏂板 5 椤规牸寮忛敊璇瘑鍒級銆乶ode --test 41 椤瑰叏缁裤€?
+## 0.7.8 淇 tokenPlainKey 鏈紶杩炴帴鍙傛暟瀵艰嚧宕╂簝
+
+- `tokenPlainKey()` 鍑芥暟浣撳紩鐢ㄤ簡 `connectionMode` / `directProbeMs`锛屼絾鍑芥暟绛惧悕娌℃敹杩欎袱涓弬鏁帮紝浠讳綍璋冪敤閮戒細鍦ㄤ唬鐞?鐩磋繛閰嶇疆涓嬫姏 `ReferenceError: connectionMode is not defined`銆傚凡琛ヨ繘绛惧悕骞堕€忎紶缁?`a6Request`銆?- 琛ュ洖褰掓祴璇曪細楠岃瘉 `tokenPlainKey` 鑳芥甯歌繑鍥炴槑鏂?key锛坰elf-test 131 椤癸級銆?- 鎺掓煡 `reasoning_content is required in thinking mode with tools` 鎶ラ敊锛堢敤鎴蜂細璇濓級锛氱‘璁ゆ槸**璇锋眰浣撻棶棰?*鈥斺€旀€濊€冩ā鍨嬭姹傚巻鍙?assistant 娑堟伅甯?`reasoning_content`锛屾崲鍟嗗鏃犳晥锛堝疄娴嬪甫璇ュ瓧娈垫垨鍘绘帀鍘嗗彶 assistant 鍧?200锛夈€傛彃浠舵妸瀹冨垽涓?permanent 閿欒涓嶆崲鍟嗘槸姝ｇ‘琛屼负锛屾湭鏀瑰姩杩欏潡閫昏緫銆?
+## 0.7.7 璁剧疆鎸佷箙鍖栵細鍙傛暟鍥哄寲杩涢粯璁ゅ€硷紝閰嶇疆鏂囦欢鍙暀涓汉鍑瘉
+
+瑙ｅ喅銆屾彃浠舵洿鏂板悗璁剧疆琚仮澶嶉粯璁ゃ€嶇殑闂銆?
+- **鎶婄敤鎴峰湪鐢ㄧ殑鍏ㄩ儴闈炰釜浜哄弬鏁板浐鍖栨垚鎻掍欢 DEFAULTS**锛?3 椤癸級锛歚reliabilityWeight` 10銆乣latencyWeight` 80銆乣hardP50Ms` 10000銆乣maxFailRate` 20銆乣minContextWindowTokens` 290000銆乣firstResponseTimeoutMs` 55000銆乣firstResponseBudgetMs` 60000銆乣maxSwitchesPerCall` 6銆乣maxSwitchesPerHour` 50銆乣takeOverExistingPin` true銆乣verbose` true 绛夈€傝繖鏍烽厤缃鐩栧眰琚竻绌?瑕嗙洊瀹夎鍚庯紝鐢熸晥鍊间粛鏄敤鎴峰湪鐢ㄧ殑鍊笺€?- **涓汉鍑瘉浠嶈蛋澶栭儴閰嶇疆**锛歚accessToken`銆乣userId`銆乣defaultControlBase` 绛夋帴鍏ュ瓧娈典繚鐣欏湪 `~/.dsh/a6-failover/config.json`锛堟彃浠剁洰褰曞锛岃鐩栧畨瑁呬笉纰帮級锛岃鏂囦欢宸蹭粠 57 椤圭簿绠€鍒?7 椤广€?- **淇濆瓨鍔犺嚜鍔ㄥ浠?*锛歚saveOverrides` 鍐欑洏鍓嶅厛鎶婂綋鍓?config.json 澶嶅埗涓?`config.json.bak`锛堝彧鐣欎笂涓€鐗堬級銆?- **鍚姩鑷姩鎭㈠**锛歚loadOverrides` 鍙戠幇涓绘枃浠朵涪澶变絾 `.bak` 瀛樺湪鏃讹紝鑷姩鎭㈠涓€娆°€?- 楠屾敹锛氱簿绠€鍚庣殑 config.json 鍚堝苟鏂伴粯璁ゅ€硷紝鐢熸晥閰嶇疆涓庡師 57 椤瑰畬鏁撮厤缃€愬瓧娈典竴鑷淬€?- 娴嬭瘯锛歴elf-test 130 椤癸紙淇 1 澶勪緷璧栨棫榛樿 0 鐨勭敤渚嬶級銆乶ode --test 41 椤瑰叏缁裤€?
+> 鍘熷畬鏁磋缃凡澶囦唤鍒?`~/.dsh/a6-failover-settings-backup.json`锛堟彃浠剁洰褰曞锛夈€?
+## 0.7.6 绉婚櫎鏍锋湰鏁伴棬妲涳紝姣忔鍙栧€欓€夋寜鏈€鏂板疄娴嬮噸鍒ょ湡瀹炴垚鏈?
+淇帀涓€涓?鍟嗗瀹炴祴鍙樿吹浜嗗嵈浠嶈閫変腑"鐨勯棶棰橈紙鍏稿瀷锛?183 瀹炴祴鍛戒腑鐜囧彧鏈?40%锛岀湡瀹炴垚鏈槸瀹樼綉鐨?1.3 鍊嶏紝瓒呰繃 0.7 闂ㄦ锛屽嵈鍥犱负闂ㄦ鍙湪鎷夎〃鏃跺垽涓€娆¤€屼竴鐩寸暀鍦ㄥ€欓€夐噷鎺掔涓€锛夈€?
+- **绉婚櫎 `minSamples`锛堣缃〉銆屽晢瀹剁粺璁¤嚦灏戦渶瑕佸嚑娆¤姹傘€嶏級**锛氫笉鍐嶅洜绔欑偣 `sample_count` 灏戝氨娣樻卑鍟嗗銆傛牱鏈皯鐨勫晢瀹朵篃杩涘€欓€夛紝濂藉潖浜ょ粰瀹炴祴閲嶅垽銆傞厤缃?瑕嗙洊灞?璁剧疆椤?鐘舵€佽緭鍑哄叏閾捐矾鍒犻櫎銆?- **姣忔鍙栧€欓€夋寜鏈€鏂板疄娴嬮噸鍒ょ湡瀹炴垚鏈棬妲?*锛坄refreshCandidateCache`锛夛細鐢ㄥ綋鍓嶅疄娴嬪懡涓巼閲嶇畻 `effRatio`锛岃秴杩?`maxEffectiveRatio`锛堥粯璁?0.7锛夊綋鍦哄墧闄わ紱瀹炴祴鍛戒腑鐜囩殑鍟嗗鎵嶉噸鍒わ紝鏃犲疄娴嬬殑娌跨敤蹇収鍒ゅ畾涓嶈鏉€銆傞噸鍒ゅ悓鏃舵洿鏂?`effRatio`/`cnyPerMillion`锛岃鎵撳垎涔熺敤鏈€鏂板€笺€?- **鍊欓€夊揩鐓цˉ鍏ㄥ畼鏂规姤浠峰瓧娈?*锛氭柊澧?`officialOutputMicros / officialCacheReadMicros / officialCacheWriteMicros / pricingCurrency`锛屼緵閲嶇畻浣跨敤銆傝€佸揩鐓х己瀛楁鏃惰烦杩囬噸鍒わ紙绛変笅娆″埛鏂帮級锛屼笉璇潃銆?- `selectionKey` 鐗堟湰 4鈫?锛堝揩鐓х粨鏋勫彉浜嗭紝鏃х紦瀛樺け鏁堥噸鎷夛級銆?- 瀹炴祴锛氭柊蹇収 145 瀹剁粡閲嶅垽鍓旈櫎 2 瀹惰秴鏍囧晢瀹讹紝4183锛堝疄娴嬪懡涓巼 40%銆乪ff 1.30锛夎姝ｇ‘鍓旈櫎銆?- 娴嬭瘯锛歴elf-test 130 椤癸紙鏂板 3 椤归噸鍒ょ敤渚嬶級銆乶ode --test 41 椤瑰叏缁裤€?
+## 0.7.5 鎹㈢敤甯傚満鎼滅储鎺ュ彛锛氬崟妯″瀷 571KB锛屽彧鍒?DSH 鍦ㄧ敤妯″瀷锛屾眹鐜囪嚜鍔ㄥ彇
+
+杩欎竴鐗堟妸鍟嗗琛ㄤ粠銆屾瘡妯″瀷鍏ㄩ噺涓嬭浇 15MB銆嶆敼鎴愩€屾湇鍔＄鎸夋ā鍨嬭繃婊?571KB銆嶃€?
+- **鏂板 `fetchChannelSearch()`**锛氭敼鐢ㄧ綉椤靛競鍦洪〉鍦ㄧ敤鐨?`/api/marketplace/channels/search?model=X&page=1&page_size=500`銆?  - 瀹炴祴鍚屼竴妯″瀷锛氭棫鎺ュ彛 15.47MB / 7.6s锛堟湇鍔＄**蹇界暐** model_name锛岃繑鍥炲叏绔?7455 listing锛夛紱鏂版帴鍙?571KB / 0.4s锛堟湇鍔＄宸茶繃婊わ紝193 鏉★級銆傚皬 26 鍊嶃€佸揩 19 鍊嶃€?  - 瀛楁涓庢棫鎺ュ彛閫愬瓧娈典竴鑷达紙67 涓級锛宍classifyListing` 闇€瑕佺殑鎶ヤ环/寤惰繜/鎴愬姛鐜?缂撳瓨浠峰叏鍦ㄣ€?  - **淇濈暀鏃ф帴鍙ｅ洖閫€**锛氭柊鎺ュ彛澶辫触锛?04/鏉冮檺鍙樺寲锛夎嚜鍔ㄩ檷绾у埌 `/api/marketplace/channels`銆?  - `parseCandidates` 鍏煎鏂版帴鍙ｇ殑鎵佸钩 `data.items[]` 缁撴瀯锛堝師鏉ュ彧璁?`channel[].listings[]`锛夈€?- **鍙埛 DSH 瀹為檯鐢ㄨ繃鐨勬ā鍨?*锛氬悗鍙板埛鏂扮殑妯″瀷娓呭崟浠庛€屽凡缂撳瓨琛ㄧ殑妯″瀷銆嶆敼涓?  `knownRoutes 鈭?prewarmRoutes 鈭?owned 鈭?allChannels` 骞堕泦锛堝彧鏈夌湡瀹炶姹傝繃/閰嶇疆杩?鍥哄畾杩?缂撳瓨杩囩殑妯″瀷锛夈€傜珯鐐逛笂鏂板啋鍑烘潵銆丏SH 娌℃坊鍔犵殑妯″瀷姘歌繙涓嶄笅杞姐€?- **鍒锋柊棰戠巼 30min 鈫?1h**锛歚channelsRefreshMs` 榛樿 3600000锛沗channelCacheTtlMs` 榛樿 3300000锛?5 鍒嗛挓锛夛紱`channelsTimeoutMs` 榛樿 30000锛堟柊鎺ュ彛澶熷揩锛夈€俙QUOTE_MAX_AGE_MS` 60min 涓嶅彉銆?- **绉婚櫎 `fxCnyPerUsd` 閰嶇疆椤?*锛氭眹鐜囩洿鎺ヤ粠 listing 鐨?`realtime_ratio_exchange_rate` 鍙栵紙绔欑偣瀹炴椂鏀粯姹囩巼锛屽疄娴?6.6757锛夛紝鍙栦笉鍒版椂鐢ㄥ唴缃厹搴?7.2銆傝缃〉瀵瑰簲杈撳叆妗嗗凡鍒犻櫎锛岄厤缃鐩栧眰涔熸竻鎺変簡杩欎釜閿€?- `selectionKey` 鐗堟湰 3鈫?锛堥厤缃粨鏋勫彉浜嗭紝璁╂棫缂撳瓨澶辨晥閲嶆媺锛夈€?- 瀹炴祴锛堢湡瀹炵珯鐐癸級锛氭柊鎺ュ彛鎷夎〃 1.62s / 71 瀹讹紙鍘?25.7s锛夛紝缂撳瓨鍛戒腑 0ms锛岀湡瀹炲垏鎹?1.20s 鎴愬姛 pin ch=5697銆?- 娴嬭瘯锛歴elf-test 127 椤广€乶ode --test 41 椤瑰叏缁匡紝缂栫爜妫€鏌ュ共鍑€銆?
+## 0.7.4 姣忔鎹㈠晢鐙珛璁℃椂 + 涓婁笅鏂囩獥鍙ｄ笅闄?
+- **棣栧潡棰勭畻涓嶅啀鏁磋疆鍏辩敤**锛氬幓鎺?`totalDeadline`锛屾敼鎴愭瘡娆″皾璇曞悇绠楀悇鐨勩€傚師鍟嗗杩炲悓瀹冪殑鍚岃矾閲嶈瘯鍏辩敤涓€绗?`firstResponseTimeoutMs`锛堥粯璁?30 绉掞紝鍒扮偣鎵嶆崲鍟嗭級锛涙瘡鎹㈠埌涓€瀹舵柊鍟嗗閲嶆柊璁′竴绗?`firstResponseBudgetMs`銆傝缃〉鎶娿€屾崲鍒版柊鍟嗗鍚庣瓑棣栧潡鐨勪笂闄愩€嶄粠 180 绉掓敼鎴?60 绉掞紝灏辨槸姣忓鏂板晢瀹舵渶澶氱瓑 60 绉掞紝涓嶄細鍥犱负鍓嶄竴瀹舵參灏辨妸鍚庨潰鐨勬満浼氬悆鍏夈€?- **鎺у埗闈㈡敼鐢ㄧ嫭绔嬭秴鏃?*锛氬悜绔欑偣纭鍥哄畾鍟嗗鐨勫線杩旇蛋 `controlTimeoutMs`锛堢嫭绔嬭鏃讹紝涓嬮檺 200 姣锛夛紝鏃笉鍚冮鍧楅绠楋紝瓒呮椂涔熷彧琛ㄧず杩欐涓嶆崲鍟嗭紙`A6_SWITCH_TIMEOUT`锛夛紝涓嶅啀璁╂暣涓姹傚け璐ャ€?- **鏂板 `minContextWindowTokens`**锛堥粯璁?`0`锛屼笉杩囨护锛夛細璁炬垚 300000 灏辫繃婊ゆ槑鏄炬斁涓嶄笅闀夸笂涓嬫枃鐨勫晢瀹躲€傜珯鐐规帴鍙ｆ病鏈夌獥鍙ｅ瓧娈碉紝鍥犳鍙鏈夎瘉鎹殑鏉ユ簮鈥斺€斿晢瀹舵弿杩伴噷鑷堪鐨勩€?M涓婁笅鏂?/ 500k context / 25涓囦笂涓嬫枃 / 涓婁笅鏂?128K銆嶏紝鎴栦笂娓告姤閿欓噷鐩磋鐨?`maximum context length is N`锛堟湰鍦颁繚鐣?7 澶╋級銆備袱鑰呴兘鏈夊彇杈冨皬鍊硷紱**鏃犺瘉鎹殑鍟嗗涓€寰嬩繚鐣?*锛屼笉鎸夌寽娴嬫窐姹般€傝缃〉鍟嗗琛ㄦ柊澧炪€屼笂涓嬫枃銆嶅垪鍖哄垎澹版槑鍊笺€佸疄娴嬪€间笌鏈煡銆?- **鏂板 `parseContextCapacity`**锛氬彧鎺ュ彈涓婃父鏄庣‘鍐欏嚭鐨勭獥鍙ｄ笂闄愩€備笉鐢?DSH 鑷繁鐨勫帇缂╂姤閿欏弽鎺紝鍥犱负閭ｄ釜闃堝€兼湰鏉ュ氨鏄寜妯″瀷绐楀彛鍑忛鐣欑畻鍑烘潵鐨勶紝浼氭妸妯″瀷鐨勭獥鍙ｅ綋鎴愬晢瀹剁殑绐楀彛銆?- 鍥炲綊锛歚scripts/guard-test.mjs` 涓夋潯渚濊禆鍏变韩棰勭畻鐨勬棫娴嬭瘯鏀逛负楠岃瘉鐙珛璁℃椂锛?9 椤瑰叏杩囷級锛沗scripts/self-test.mjs` 鏂板 14 椤圭獥鍙ｈВ鏋愪笌杩囨护鏂█锛?27 椤瑰叏杩囷級锛沗routing-test` 5 椤广€乣delivery-test` 16 椤广€佺紪鐮佹鏌ュ潎閫氳繃銆?
+## 0.7.3 闄愬埗璁块棶鎻愮ず鏀逛负鍙崲鍟嗛噸璇?
+- 璇嗗埆鍒板崰浣嶅搷搴?ID 鍚庯紝鍏堟墸浣忊€滀复鏃堕檺鍒惰闂€濈殑鎻愮ず姝ｆ枃锛沠inish 纭鏄崰浣嶉敊璇椂涓㈠純杩欐鏂囧瓧骞舵寜鍙仮澶嶉敊璇鐞嗭紝涓嶅啀鍐掑厖鎴愬姛鍥炵瓟锛屼篃涓嶄細鎶婇敊璇枃妗堟樉绀虹粰鐢ㄦ埛銆?- 杩欑被閿欒鍗充娇宸插嚭鐜版鏂囦篃鍏佽鎹㈠晢瀹讹紱璺宠繃鍚屽晢瀹堕噸璇曪紝鐩存帴鍒囨崲鍒颁笅涓€涓€欓€夈€傛櫘閫氶敊璇湪宸茶緭鍑烘鏂囧悗浠嶄笉閲嶆挱锛岄伩鍏嶉噸澶嶄氦浠樸€?- 鏂板鍥炲綊锛氬崰浣嶉敊璇Е鍙戞崲鍟嗕笖鎻愮ず鏂囨涓嶅娉勶紱鏅€氬搷搴?ID 姝ｅ父浜や粯銆?
+## 0.7.2 璇嗗埆涓婃父闄愬埗璁块棶鍗犱綅鍝嶅簲
+
+- 灏嗗疄闄呬細璇濅腑纭鐨?responseId `resp_freeipblk00000000000000000` 浠庢甯?stop 杞负 `A6_UPSTREAM_ACCESS_RESTRICTED`锛屼笉鍐嶈涓烘垚鍔熴€?- 鍙尮閰嶈鏄庣‘鏍囪锛屼笉鎸夋櫘閫氬洖绛旂殑鍏抽敭璇嶅垽閿欍€傛爣璁板湪 finish 鎵嶅嚭鐜帮紝宸蹭氦浠樺唴瀹瑰悗涓嶉噸鎾紱鏈獙璇侀檺鍒舵潵婧愭垨鎹㈠晢鑳藉惁瑙ｅ喅銆?
+## 0.7.1 鐩磋繛浼樺厛锛屽け璐ヨ嚜鍔ㄥ垏浠ｇ悊
+
+- **鏂板 `connectionMode`**锛堥粯璁?`direct-first`锛夛細鍏堢洿杩烇紝鐩磋繛鍦?`directProbeMs`锛堥粯璁?1500ms锛夊唴杩炰笉涓婂氨鑷姩鍒囦唬鐞嗐€傚彲閫?`proxy-first` / `direct-only` / `proxy-only`銆?  - 鐩磋繛缁欑煭鎺㈡椿瓒呮椂锛岄伩鍏嶆瘡娆￠兘绛?10~20 绉掓墠鍒囦唬鐞嗭紱杩炲緱涓婂氨涓€鐩磋蛋鐩磋繛锛屼笉纰颁唬鐞嗐€?  - HTTP 4xx/5xx 鏄珯鐐圭湡鐨勫洖浜嗭紝涓嶇畻銆岃繛涓嶄笂銆嶏紝涓嶄細缁曚唬鐞嗐€?  - 淇簡 `viaProxy` 闂寘寮曠敤浜嗘湭澹版槑鐨?`proxyUrl` 鍙橀噺锛堜細璁╂墍鏈変唬鐞嗚姹?0 绉掑け璐ュ苟琚寘瑁呮垚 `A6_NETWORK`锛夈€?- 璁剧疆椤垫柊澧炪€岃繛鎺ユ柟寮忋€嶄笅鎷変笌銆岀洿杩炴帰娲昏秴鏃躲€嶅瓧娈碉紱`lib/overrides.js` 鍚屾鍔犲叆鐧藉悕鍗曘€?- 瀹炴祴锛歚proxy-only` 1.21s OK锛沗direct-first` 2.38s OK锛?.5s 鎺㈡椿澶辫触鍚庡垏浠ｇ悊锛夈€?- 淇鍚庣殑鍏ㄩ噺娴嬭瘯锛歴elf-test 108 椤广€乶ode --test 38 椤瑰叏缁匡紝缂栫爜妫€鏌ュ共鍑€銆?
+## 0.7.0 浠ｇ悊鏀寔 + 鍒囨崲涓嶅啀鐜板満鎷夎〃
+
+杩欎竴鐗堣В鍐炽€岀綉椤垫槑鏄庤兘鎵撳紑锛屾彃浠跺嵈涓€鐩村け璐ャ€嶇殑鏍规湰鍘熷洜銆?
+- **鏂板 `proxyUrl`**锛欰6API 鐨勫煙鍚嶏紙`main.apisnode.cc`锛夎В鏋愬埌 **172.80.127.x 绉佹湁鍦板潃娈?*锛岀洿杩炲繀鐒惰秴鏃讹紝娴忚鍣ㄨ兘鎵撳紑鏄洜涓鸿蛋浜嗙郴缁熶唬鐞嗐€侼ode 鐨?fetch 涓嶈绯荤粺浠ｇ悊锛屾墍浠ヤ箣鍓嶆墍鏈夋帶鍒堕潰璇锋眰閮藉湪杩炰竴涓涓嶇潃鐨勭缃?IP銆?  - 鐢?Node 鍐呯疆 `http`/`https` 鎵嬪啓 CONNECT 闅ч亾锛堜笉渚濊禆 undici锛孌SH 鐨?Node 閲?import 涓嶅埌瀹冿級銆?  - **CONNECT 涔嬪悗蹇呴』鎵嬪姩 `tls.connect`**锛氱洿鎺ユ妸瑁?socket 浜ょ粰 `https.Agent.createConnection`锛孉gent 浼氳涓恒€屽凡鏄?TLS 浼氳瘽銆嶈€岃烦杩囨彙鎵嬶紝鏄庢枃鍙戝埌 443 涓婏紝杈圭紭鑺傜偣鍥?`HTTP 400 Domain Not Configured`鈥斺€旂湅璧锋潵鍍忓煙鍚嶆病閰嶏紝瀹為檯鏄病鍔犲瘑銆?  - 闅ч亾涓茶鍖栵細鏈湴浠ｇ悊瑙ｆ瀽锛坴erge-mihomo锛夊湪鍚屾椂寮€澶氭潯闅ч亾鏃朵細鎺愭帀鏂拌繛鎺ワ紝25 MB 鐨勮〃鍜岃闃呭垪琛ㄥ苟鍙戜細浜掔浉鎼炴銆?- **琛ュ叏 `proxyUrl` 閫忎紶**锛歚pinChannel` / `unpinChannel` / `tokenPlainKey` 涓変釜鍑芥暟涔嬪墠娌″甫杩欎釜鍙傛暟锛屽鑷淬€屾煡 pin 姝ｅ父銆佸啓 pin 蹇呯劧澶辫触銆嶃€?- **鍒囨崲鍙缂撳瓨锛岀粷涓嶇幇鍦烘媺琛?*锛氬晢瀹惰〃瀹炴祴 25 MB銆?5~60 绉掋€傜幇鍦?`pickCachedCandidates` 鍙鏈湴缂撳瓨锛堟绉掔骇锛夛紝琛ㄧ敱鏂板鐨?`channelsRefreshMs`锛堥粯璁?30 鍒嗛挓锛夊悗鍙板埛鏂般€?- **鏂板 `channelsTimeoutMs`**锛堥粯璁?90 绉掞級锛氬晢瀹惰〃涓撶敤瓒呮椂锛屼笉鍐嶅拰銆屾煡 pin銆嶉偅绉嶅嚑鐧惧瓧鑺傜殑璇锋眰鍏辩敤 `controlTimeoutMs`锛?0 绉掞級銆?- `planSwitch` 鐨勬暣浣撳厹搴曡秴鏃舵敼涓?`controlTimeoutMs + channelsTimeoutMs`锛屽彧闃叉寕姝伙紝涓嶅啀璇激銆?- 瀹炴祴锛堢湡瀹炵珯鐐癸級锛氶鐑晢瀹惰〃 25.7s / 73 瀹?鈫?鍒囨崲 **5.81s 鎴愬姛锛宲in 鍒?ch228**銆?
+## 0.6.7 鎺у埗闈笉鍙敤鏃堕檷绾э紝涓嶅啀璁╂暣杞璇濆け璐?
+绔欑偣鏁翠綋鎸傛帀锛圱CP 閫氥€丠TTP 鍏ㄨ秴鏃讹級鏃讹紝鎻掍欢鍘熸湰姣忚疆閮藉幓璇曚竴娆″垏鎹€佸け璐ラ攣 15 绉掋€佷笅涓€杞啀璇曪紝澶辫触娆℃暟涓€璺爢鍒?36锛屾渶鍚庢姏 `A6_ROUTE_NOT_READY` 璁╂暣杞璇濆け璐ャ€傜敤鎴风湅鍒扮殑灏辨槸銆屽鐞嗗け璐?路 鎺у埗闈㈠浜庡喎鍗存湡銆嶅弽澶嶅嚭鐜般€?
+- **鏂板鎺у埗闈㈢啍鏂?*锛氳繛缁け璐ヨ秴杩?`controlUnavailableMs`锛堥粯璁?**2 鍒嗛挓**锛夊悗鏁翠綋鏀惧純锛屼笉鍐嶆墦鎵版帶鍒堕潰锛岀洿鎺ユ妸璇锋眰浜ょ粰骞冲彴榛樿璺敱璺戝畬銆俙0` 鍏抽棴锛堟棫琛屼负锛夈€?- **鏂板浣庨鎺㈡椿**锛氶檷绾ф湡闂存瘡 `controlProbeMs`锛堥粯璁?30 绉掞級鍙鎺㈡祴涓€娆★紝绔欑偣涓€娲昏繃鏉ョ珛鍒绘仮澶嶆櫤鑳介€夊晢锛屽苟璁?`control-recovered` 浜嬩欢銆?- **鍥涘鏀捐**锛堝師鏈兘鎶?`A6_ROUTE_NOT_READY`锛夛細
+  - `planSwitch` 鐔旀柇鐭矾甯?`unavailable` 鏍囪锛屼笉鍐嶅幓璇曞鐢ㄨ矾鐢憋紱
+  - `beginRequest` 閬囧埌 `unavailable` 鍙 `control-degraded` 浜嬩欢骞舵斁琛岋紱
+  - `ensurePlatform` 娓呯悊鍥哄畾鍟嗗澶辫触鏃讹紝鎺у埗闈笉鍙敤灏辨斁琛岋紙娈嬬暀 pin 浜ょ粰骞冲彴璺敱澶勭悊锛夛紱
+  - `restoringAll` / `restorePending` 鍦ㄦ帶鍒堕潰涓嶅彲鐢ㄦ椂涓嶅啀鎷﹁姹傘€?- 鍐峰嵈鏈熸湰韬篃鍙備笌鐔旀柇鍒ゅ畾锛堝喎鍗村彧琛ㄧず銆屽埆绔嬪埢閲嶈瘯銆嶏紝鐔旀柇鎵嶆槸銆屾暣浣撴斁寮冦€嶏級銆?- 瀹炴祴锛堟绔欙級锛氱 1 娆?10.6 绉掕秴鏃?鈫?绗?2 娆＄啍鏂?鈫?鍏ュ彛 **2 姣**杩斿洖鏀捐锛屼笉鍐嶆姏閿欍€?
+## 0.6.6 鎸夊畼缃戠湡瀹炶处鍗曟牎鍑?
+- **淇竴涓潤榛樺け鏁堢殑 bug**锛歚normalizeWorkload` 涓嶆槸骞傜瓑鐨勨€斺€斿畠璇婚厤缃敭 `unmeasuredMerchantCacheHitRate`锛屽嵈杈撳嚭鐭悕 `unmeasuredCacheHitRate`锛岃€?`priceModel` 鍐呴儴浼氬啀娲椾竴娆★紝绗簩娆″氨璇讳笉鍒帮紝鎶婂晢瀹剁紦瀛樺亣璁?*闈欓粯娓呮垚 0**銆傚悗鏋滄槸鎵€鏈夊晢瀹堕兘琚寜銆屽畬鍏ㄦ棤缂撳瓨銆嶄及浠凤紝鐪熷疄鎴愭湰楂樹及鏁板€嶏紝涓旀病鏈変换浣曟姤閿欍€傜幇鍦ㄤ袱濂楅敭鍚嶉兘璁わ紝`outputToInput` 鍚岀悊銆?- **鏂板 `officialPriceOverride`**锛氬畼缃戝熀鍑嗕环锛堝厓/鐧句竾 token锛宍{input, output, cacheRead}`锛夈€傚疄娴嬬珯鐐硅繑鍥炵殑 `official_price` 姣?DeepSeek 瀹樼綉鐪熷疄璐﹀崟浣庝竴涓暟閲忕骇锛堢珯鐐?楼0.15 杈撳叆 vs 璐﹀崟鎶樼畻 楼1.0 閲忕骇锛夛紝鎷跨珯鐐逛环褰撳垎姣嶄細璁╂墍鏈夊晢瀹堕兘鏄惧緱璐点€侀棬妲涜鏉€鍚堟牸鍟嗗銆傚～浜嗗氨鏇挎崲鍒嗘瘝锛岀暀绌轰粛鐢ㄧ珯鐐逛环銆?- 瑕嗙洊鍊兼寜鍟嗗閭ｆ潯鎶ユ枃鐨勫崟浣嶈В閲婏紝涓嶇鏀?`pricing_currency` / `pricing_unit`锛岄伩鍏?`priceBasis` 鍒ゅ竵绉嶅啿绐併€?- 瀹炴祴褰卞搷锛?93 鏉?listing锛屽畼缃戝熀鍑嗘敼鐢ㄧ湡瀹炶处鍗曟牎鍑嗗悗锛夛細鎴愭湰瓒呯嚎娣樻卑浠?8 瀹堕檷鍒?**1 瀹?*锛岀湡瀹炴垚鏈洖鍒?0.22~0.83 鐨勫悎鐞嗗尯闂淬€?
+## 0.6.5 閫夊晢鍙ｅ緞涓夐」淇
+
+- **浠锋牸闂ㄦ鏀圭敤鍟嗗鑷繁鐨勭湡瀹炴垚鏈?*锛氫互鍓嶇敤銆屽畼缃戝悓绛夊懡涓巼銆嶅垽闂ㄦ锛屼細鏀捐繘鏉ャ€屾爣浠蜂究瀹溿€佺紦瀛樿浠锋瀬浣庛€佸疄闄呭嚑涔庝笉鍛戒腑銆嶇殑鍟嗗锛堝疄娴嬫渚嬶細input 0.44 鍊嶇湅鐫€杈炬爣锛屾寜瀹炴祴 15% 鍛戒腑鐜囩畻鏄畼缃戠殑 2.59 鍊嶏級銆傜幇鍦ㄦ湁鏈満瀹炴祴鍛戒腑鐜囧氨鎸夌湡瀹炴垚鏈垽锛?*杩樻病瀹炴祴杩囩殑鍟嗗浠嶆寜鏍囦环鍊嶇巼鍒?*锛屼笉浼氳 `unmeasuredMerchantCacheHitRate=0` 涓€娆℃墦姝汇€?- **p50 閫€鍑烘墦鍒嗭紝鍙仛鍏ラ€夐棬妲?*锛歚hardP50Ms` 涓庛€屽彇杈冨揩涓€鍗娿€嶇户缁敤 p50锛宍rankCandidates` 涓嶅啀璇?p50銆備互鍓?p50 鏃㈢瓫鍙堢畻鍒嗭紝绛変簬瀵瑰巻鍙叉參鐨勫晢瀹剁綒涓ゆ锛岃繕浼氳銆屽巻鍙蹭笂涓€鐩村緢蹇€佹鍒诲緢鎱€嶇殑鍟嗗鍗犲埌涓嶈鏈夌殑寤惰繜鍒嗐€?- **寤惰繜寰楀垎鏀圭敤绔欑偣銆屽欢杩熴€嶅垪**锛氭柊澧?`siteLatencyOf()`锛屼紭鍏堝彇 listing 鐨?`last_test_response_ms`锛堢珯鐐规渶杩戜竴娆＄湡瀹炲搷搴旇€楁椂锛夛紝娌℃祴杩囨墠閫€鍥?p50 骞舵爣璁?`p50-fallback`锛涙湰鏈洪鍧楀疄娴嬪 2 涓牱鏈椂鐢ㄥ疄娴嬭鐩栵紝鏍囪 `measured-first-block`銆傜姸鎬侀〉鏂板銆屾墦鍒嗙敤寤惰繜銆嶄竴琛岋紝鑳界湅鍑鸿繖涓暟鏄珯鐐瑰疄娴嬨€乸50 鍏滃簳杩樻槸鏈満瀹炴祴銆?- 椤哄甫淇帀涓€涓棫 bug锛歚classifyListing` 杩囧幓鎬绘妸 `unmeasuredMerchantCacheHitRate` 褰撴垚瀹炴祴鍊间紶缁?`priceModel`锛屼娇 `merchantCacheHitMeasured` 璇姤涓?true銆傜幇鍦ㄥ懡涓巼鏄笁鎬侊紙瀹炴祴 / 閰嶇疆鍐欐 / 鏈祴锛夛紝鏈祴鏃朵氦缁?`priceModel` 鑷繁鍏滃簳銆?- 瀹炴祴褰卞搷锛?93 鏉?listing銆佹湰鏈?6 瀹跺凡鏈夊疄娴嬶級锛氶棬妲涗粠銆屽叏閮ㄦ斁琛屻€嶅彉鎴愭窐姹?66 瀹舵垚鏈秴绾匡紱channel 4137 鐢辩 1 鍚嶅彉涓烘窐姹帮紝7074 鐢辩 8 鍚嶅崌鍒扮 3 鍚嶃€?
+## 0.6.4 鎺ョ绔欑偣宸叉湁鐨勫浐瀹氬晢瀹?
+- 鏂板 `takeOverExistingPin`锛堣缃〉銆? 路 鍟嗗绛涢€変笌鎵撳垎銆嶁啋銆屾帴绠＄珯鐐瑰凡鏈夌殑鍥哄畾鍟嗗銆嶏紝榛樿鍏抽棴锛夈€傚叧闂椂琛屼负涓?0.6.3 涓€鑷达細绔欑偣涓婂嚭鐜伴潪鏈彃浠惰缃殑鍥哄畾鍟嗗灏变繚鐣欏畠锛屾湰娆￠€夊晢浠?`A6_ROUTE_NOT_READY` 缁撴潫銆?- 寮€鍚悗锛氬厛鎸変环鏍间笌璐ㄩ噺闂ㄦ閫夊€欓€夈€傞€夊嚭鏇村悎閫傜殑鍟嗗 鈫?瑙ｉ櫎澶栭儴鍥哄畾銆佹敼缁戝€欓€夛紝澶辫触鍒欐妸鍘熷浐瀹氭寜鍘?`fallback_to_smart_routing` 杩樺師锛屽苟璁?`pin-takeover` / `pin-takeover-rollback` 浜嬩欢锛涘師鏉ラ偅瀹跺氨鏄渶浼?鈫?鍙€熺敤锛坄adopt`锛夛紝涓嶆敼绔欑偣璁剧疆锛屼篃涓嶅啓褰掑睘璁板綍锛屽洜姝ょ┖闂叉椂涓嶄細鏇垮畠 unpin銆?- 鏂板浜嬩欢 `pin-preserved`锛堜繚鐣欏閮ㄥ浐瀹氭椂璁颁笅娓犻亾涓庡師鍥狅級銆乣pin-adopted`銆?- 娉ㄦ剰锛氳瑙ｉ櫎鐨勫閮ㄥ浐瀹氫笉浼氬湪鎻掍欢绌洪棽鍚庤嚜鍔ㄦ仮澶嶏紝杩欐槸鎺ョ鐨勪唬浠枫€?
+## 0.6.3 璁剧疆椤垫洿鏂?
+- 鍒囨崲涓庣瓑寰呮柊澧烇細鍘熻矾棣栧潡绛夊緟锛堥粯璁?0绉掞紝1锝?80锛夈€侀鍧楁€婚绠楋紙榛樿180绉掞紝1锝?80锛夈€佽緭鍑哄悗鍋滈】锛堥粯璁?0绉掞紝1锝?00锛夈€佸師璺揩閫熷け璐ラ噸璇曪紙0鎴?娆★級銆備繚瀛樺悗瀵瑰悗缁姹傜敓鏁堛€?- 瑙ｉ噴杈撳叆鍗曚环棰濆闂ㄦ鍜屾渶灏戠珯鐐规牱鏈暟锛涘垹闄ゆ棤鍙傛暟鎺掑簭鍒嗙粍鍙婂凡涓嶅弬涓庡垏鎹㈢殑鏃ч檷绾с€佸幓閲嶈缃€?
+# 0.6.2 鍙戝竷璇存槑
+
+- 鏈夋晥棣栧潡鎬婚绠椾粠 60 绉掓彁楂樺埌 180 绉掞紝鍖呭惈鍘熻矾閲嶈瘯銆佹崲鍟嗗強鏂板晢瀹跺搷搴斻€傚師璺?30 绉掓崲鍟嗚Е鍙戝拰棣栧潡鍚庣殑鍋滈】瑙勫垯淇濇寔涓嶅彉銆?
+# 0.6.1 鍙戝竷璇存槑
+
+- 鍚姩鍜屾墜鍔ㄦ仮澶嶅钩鍙伴粯璁わ細娓呴櫎鍙楃浠ょ墝涓嬪叏閮ㄦā鍨嬪浐瀹氳褰曞苟鍥炴煡锛屼繚鐣欏叾浠栦护鐗屻€傚け璐ユ樉绀烘仮澶嶄腑骞跺悗鍙伴噸璇曘€?- 鎵嬪姩鏅鸿兘璺敱鏀逛负鎸夋柊璇锋眰鍥哄畾妯″瀷锛屼笉鍐嶆彁鍓嶇粦瀹氬叏閮ㄥ凡鐭ユā鍨嬨€?- 鍚姩纭澶辫触杩斿洖鏄庣‘鐨?A6_ROUTE_NOT_READY銆傝缃〉澧炲姞绛夊緟妯″瀷鏂拌姹傜姸鎬併€?- 38 椤规祴璇曢€氳繃锛屽寘鍚?63 椤归泦鎴愭柇瑷€锛涚湡瀹炶处鎴锋浘瀹屾垚鍙楃浠ょ墝 7鈫? 瑙ｇ粦锛屽叾浠栦护鐗?4鈫? 淇濈暀銆傚皻鏈獙璇佺湡瀹炴ā鍨嬪搷搴旈€熷害銆?
+## 0.6.0 鍙戝竷璇存槑
+
+- 鏂板惎鍔ㄧ殑 DSH 榛樿浜ょ粰骞冲彴閫夎矾锛屽仴搴疯姹傜洿鎺ュ彂鍑恒€傝嚜鍔ㄦ帴绠¤窡韪墍鏈夊彈绠′細璇濓紝绌洪棽鍚庨噴鏀炬彃浠舵寔鏈夌殑鍥哄畾鍟嗗銆?- 鎵嬪姩鏅鸿兘璺敱瀵瑰綋鍓?DSH 杩涚▼鐢熸晥锛岃缃〉鍙煡鐪嬪悇璺敱鐨勫晢瀹躲€佷环鏍笺€佺紦瀛樼巼鏉ユ簮鍜屽巻鍙?P50锛屽苟鍙墜鍔ㄦ仮澶嶅钩鍙拌矾鐢便€?- 浠庡彂璧锋ā鍨嬫祦寮€濮嬭绠楅鍧楁湁鏁堝搷搴斻€?0 绉掓棤杩涘睍瑙﹀彂鍒囨崲锛屽師璺噸璇曘€佸垏鎹㈠拰绛夊緟鏂板晢瀹跺叡浜?60 绉掗鍧楅绠椼€傚凡浜х敓鏈夋晥鍐呭鏃朵繚鐣欒緭鍑恒€?- 鍊欓€夊厛杩囦环鏍煎拰璐ㄩ噺闂ㄦ锛屽啀浠庡巻鍙?P50 鏈€浣庣殑涓€鍗婁腑閫夋嫨鍟嗗銆傛牸寮忓紓甯哥暀涓嬫湰鍦拌瘉鎹紝渚涚敤鎴疯嚜琛屽垽鏂拰涓炬姤銆?
+## 0.5.1 鍙戝竷璇存槑
+
+- 鍥哄畾鍟嗗璇锋眰鎼哄甫 `fallbackToSmartRouting`銆傚紑鍚椂鍏佽绔欑偣鍦ㄥ浐瀹氬晢瀹朵笉鍙敤鏃惰嚜琛岄€夎矾锛涘彧鏈夎兘纭鍥哄畾娓犻亾鐨勭敤閲忔墠褰掑叆璇ユ笭閬撱€?- 宸茶緭鍑哄唴瀹圭殑璇锋眰閬囧埌鍙仮澶嶆晠闅滄椂锛屾湰杞姤鍛婇敊璇€傞粯璁ゅ鍙瘑鍒殑鍥哄畾娓犻亾璁板綍 `channel-quarantined`锛屽悗缁€夊晢鍦ㄩ殧绂绘湡鍐呮帓闄よ娓犻亾銆俙postContentBadTtlMs` 榛樿 30 鍒嗛挓锛屽埌鏈熷悗璇ユ笭閬撳彲閲嶆柊鍙備笌绛涢€夈€?- `events.jsonl` 涓殑 `boot` 浜嬩欢璁板綍 `version`銆侀鐑矾鐢辨暟閲?`prewarmRoutes` 鍜岀珯鐐规櫤鑳藉厹搴曞紑鍏?`fallbackToSmartRouting`銆傛牳楠屽畨瑁呮椂锛屾煡鐪嬫渶杩戜竴娆?`boot` 鐨?`version` 鏄惁涓?`0.5.1`銆?

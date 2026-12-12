@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { diagnoseStreamFailure, compactDiagnosis, formatDiagnosis, isConnectFailure } from './diagnose.js';
 
 /** 使用单调时钟为同一逻辑请求内的所有尝试计时。 */
 const PERMANENT_CODES = new Set([
@@ -229,15 +230,25 @@ function timedScope(parent, initialLimit, initialCode) {
   };
 }
 
-// Only fixed protocol rules and locally generated request identifiers enter evidence.
+/**
+ * 只让白名单里的码原样透出，其余一律折叠成 STREAM_FAILURE。
+ *
+ * 白名单的用意是避免把上游原文（可能含 prompt 片段）泄进日志；代价是
+ * 0.11.4 现场那样：`UND_ERR_CONNECT_TIMEOUT` 被折叠成 `STREAM_FAILURE`，
+ * 68 条日志长得一模一样，看不出「根本没连上」。
+ * 连接类错误码不含任何用户内容，可以安全透出，且正是排查最需要的，
+ * 所以单独放行一类。
+ */
 function safeFailureCode(code) {
-  return PERMANENT_CODES.has(code) || Object.hasOwn(timeoutMessages, code)
-    || /^(?:HTTP_[1-5]\d\d|SERVER|NETWORK|EMPTY_RESPONSE|TRUNCATED|A6_STREAM_FORMAT|A6_STREAM_PREFIX_LIMIT|A6_UPSTREAM_ACCESS_RESTRICTED)$/.test(code)
-    ? code : 'STREAM_FAILURE';
+  const value = String(code || '').trim().toUpperCase();
+  if (isConnectFailure(value)) return value;
+  return PERMANENT_CODES.has(value) || Object.hasOwn(timeoutMessages, value)
+    || /^(?:HTTP_[1-5]\d\d|SERVER|NETWORK|EMPTY_RESPONSE|TRUNCATED|A6_STREAM_FORMAT|A6_STREAM_PREFIX_LIMIT|A6_UPSTREAM_ACCESS_RESTRICTED)$/.test(value)
+    ? value : 'STREAM_FAILURE';
 }
 
 export async function* guardedStream({
-  options, cfg, openStream, planSwitch, onFailure, onSuccess, onEvent, onUsage,
+  options, cfg, openStream, planSwitch, onFailure, onSuccess, onEvent, onUsage, resolveBaseURL,
 }) {
   const emit = (event) => { try { onEvent?.(event); } catch { /* 忽略日志故障 */ } };
   const original = { provider: String(options?.provider || ''), model: String(options?.model || '') };
@@ -461,15 +472,56 @@ export async function* guardedStream({
       yield chunk;
     }
     signal?.throwIfAborted();
-    if (didThrow) throw thrown;
+    /**
+     * 所有换商手段用尽，这一轮注定失败：把「原因 + 怎么办」塞进错误里。
+     *
+     * 为什么必须在这里做：DSH 界面上用户能看到的只有 failure.message，
+     * 而 0.11.4 现场它一直是 `STREAM_FAILURE` 这种折叠后的码，或者一句
+     * 「模型流抛出异常」。用户根本无法判断该改配置、换站点还是等一等。
+     * 这里补的是可执行信息，不改 code（分类仍走 code）。
+     */
+    const baseURLOfRoute = () => {
+      try { return resolveBaseURL?.(route.provider) || ''; } catch { return ''; }
+    };
+    const diagnosis = verdict.kind === 'ok' || verdict.kind === 'cancelled' ? null : (
+      diagnoseStreamFailure(
+        { code: verdict.code, message: verdict.message, status: verdict.status, cause: thrown?.cause },
+        { provider: route.provider, model: route.model, baseURL: baseURLOfRoute() },
+      ) || {
+        // 兜底：不是连接/凭据/额度/模型名这类可判定问题，也要说清「试了几家、都怎么失败的」。
+        code: safeFailureCode(verdict.code), severity: 'degraded', kind: 'merchant',
+        title: `${route.model} 这一轮没跑通`,
+        cause: `已尝试 ${attempt} 次、换过 ${switches} 家商家，最后一次是「${verdict.message || verdict.code || '未知原因'}」`
+          + `${switches >= maxSwitches ? `；换商次数已达上限（maxSwitchesPerCall=${maxSwitches}）` : ''}。`,
+        solution: switches >= maxSwitches
+          ? '在设置页调大「单次请求最多换商家数」，或稍后重试（同一时间多家都在限流时，重试比换商更有效）。'
+          : '稍后重试；若持续出现，在站点控制台查看该模型的商家状态与投诉记录。',
+      }
+    );
+    if (diagnosis) {
+      emit({ type: 'failure-diagnosed', ...route, ...compactDiagnosis(diagnosis) });
+    }
+    const enrich = (failure) => (diagnosis
+      ? { ...failure, message: formatDiagnosis(diagnosis), code: failure?.code || diagnosis.code, diagnosis }
+      : failure);
+
+    if (didThrow) {
+      if (diagnosis) {
+        thrown = Object.assign(new Error(formatDiagnosis(diagnosis)), {
+          code: thrown?.code || diagnosis.code,
+          failure: enrich({ code: safeFailureCode(verdict.code), message: verdict.message }),
+        });
+      }
+      throw thrown;
+    }
     // DSH 将缺少 finish 的流解释为正常停止，补齐失败终结块。
     const terminal = verdict.kind === 'truncated'
       || (verdict.kind === 'empty' && (finish.reason?.kind || 'stop') === 'stop')
-      ? errorFinish(verdict) : finish;
+      ? errorFinish(enrich(verdict)) : finish;
     if (terminal) yield terminal;
     signal?.throwIfAborted();
     // 保留终结块供 DSH 入档，再走流异常分支，避免请求级恢复器重播已输出内容。
-    if (sawVisible && verdict.kind !== 'ok') throw streamError(terminal?.reason?.failure, verdict);
+    if (sawVisible && verdict.kind !== 'ok') throw streamError(enrich(terminal?.reason?.failure), verdict);
     return;
   }
 }
