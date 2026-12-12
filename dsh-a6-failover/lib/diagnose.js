@@ -194,14 +194,35 @@ export function diagnoseStreamFailure(failure, ctx = {}) {
   const target = host || ctx.provider || '模型服务';
 
   if (isConnectFailure(raw) || isConnectFailure(underlying)) {
+    const probeUrl = String(ctx.baseURL || `https://${host}`).replace(/\/+$/, '');
+    // ctx.probeSummary 由真实探针填（见 lib/probe.js）：没有它，这句话只能猜「大概是 DNS」。
+    const probeLine = ctx.probeSummary ? `实测：${ctx.probeSummary}。` : '';
+    const advice = (() => {
+      if (ctx.probeVerdict === 'reachable') {
+        return `实测 TCP 可以建连，说明不是本机出不去，网络到 ${host} 是通的。`
+          + `继续查这个主机名是否真的提供 OpenAI 兼容接口：curl -sS -m 8 ${probeUrl}/v1/models`
+          + '（返回 404 / HTML 说明 /v1 不在这台主机上；返回 401 说明主机对、但 Key 不属于该站点）。';
+      }
+      if (ctx.probeVerdict === 'dns-failed') {
+        return `实测 DNS 解析不出 ${host} 的地址：域名可能已停用，或本机 DNS 被污染。`
+          + '换一个能解析的站点入口，或改用可信 DNS 后重启 DSH。';
+      }
+      if (ctx.probeVerdict === 'unreachable') {
+        return `实测解析出的地址 TCP 连不上：本机到这些地址的网络不通（污染 / 被墙 / 节点故障）。`
+          + '换一个能直连的站点入口；或给 DSH 主进程设置 HTTPS_PROXY 环境变量后重启'
+          + '（插件里的「代理」只作用于控制面，不影响模型请求）。';
+      }
+      return `先确认 ${host || 'provider 的 baseURL'} 在命令行能通：curl -sS -m 8 ${probeUrl}/v1/models。`
+        + '若直连超时，说明该主机名在本机解析到了不可达地址；换一个能直连的站点入口，'
+        + '或给 DSH 主进程设置 HTTPS_PROXY 环境变量后重启（注意：插件里的「代理」只作用于控制面，不影响模型请求）。';
+    })();
     return {
       code: raw || underlying, severity: 'fatal', kind: 'network',
       title: `连不上模型服务 ${target}`,
       cause: `请求根本没有到达站点（底层 ${underlying || raw}）：DNS 解析不可达、TCP 被拒或超时。`
-        + '这种情况下站点后台不会留下任何调用记录。',
-      solution: `先确认 ${host || 'provider 的 baseURL'} 在命令行能通：curl -sS -m 8 ${ctx.baseURL || `https://${host}`}/v1/models。`
-        + '若直连超时，说明该主机名在本机解析到了不可达地址；换一个能直连的站点入口，'
-        + '或给 DSH 主进程设置 HTTPS_PROXY 环境变量后重启（注意：插件里的「代理」只作用于控制面，不影响模型请求）。',
+        + '这种情况下站点后台不会留下任何调用记录。' + probeLine,
+      solution: advice,
+      probe: ctx.probeVerdict || '',
     };
   }
   if (raw === 'AUTH' || raw === 'UNAUTHORIZED' || raw === 'INVALID_CREDENTIAL' || failure?.status === 401) {

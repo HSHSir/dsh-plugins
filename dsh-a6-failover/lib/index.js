@@ -203,6 +203,8 @@ export function apply(ctx, config) {
       resolveBaseURL: (p) => {
         try { return baseURL(p) || activeSwitcher.resolveSite(p)?.controlBase || ''; } catch { return ''; }
       },
+      // 探活只在连接类失败时触发，超时给短一点：失败反馈不该被探测拖住。
+      probeTimeoutMs: Math.min(5000, Math.max(1000, Number(activeConfig.firstResponseTimeoutMs) || 5000)),
       planSwitch: (args) => activeSwitcher.planSwitch({ ...args, failedChannelId: requestPin?.channelId, failedGeneration: requestGeneration }),
       onFailure: (failure) => {
         const evidence = failure.evidence;

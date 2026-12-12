@@ -1,6 +1,6 @@
 {
     "name":  "dsh-a6-failover",
-    "version":  "0.11.6",
+    "version":  "0.11.7",
     "description":  "DSH a6-failover: switch A6API merchants when model responses fail; price by real usage, drop merchants over 70% of official cost.",
     "icon":  "assets/a6-icon.png",
     "type":  "module",
@@ -43,7 +43,7 @@
                     "dsh":  "\u003e=0.2.1-rc.2 \u003c0.4.0-0"
                 },
     "scripts":  {
-                    "test":  "node --unhandled-rejections=strict --test scripts/self-test.mjs scripts/guard-test.mjs scripts/routing-test.mjs scripts/delivery-test.mjs scripts/install-test.mjs scripts/diagnose-test.mjs scripts/control-unusable-test.mjs scripts/stream-diagnosis-test.mjs",
+                    "test":  "node --unhandled-rejections=strict --test scripts/self-test.mjs scripts/guard-test.mjs scripts/routing-test.mjs scripts/delivery-test.mjs scripts/install-test.mjs scripts/diagnose-test.mjs scripts/control-unusable-test.mjs scripts/stream-diagnosis-test.mjs scripts/probe-test.mjs",
                     "self-test":  "node scripts/self-test.mjs",
                     "package:release":  "node scripts/package-release.mjs"
                 },

@@ -11,3 +11,9 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 本地备份：改配置前留的副本，不该进仓库
+*.bak
+*.bak-*
+*.pre-*-bak
+*.orig

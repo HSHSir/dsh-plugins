@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { diagnoseStreamFailure, compactDiagnosis, formatDiagnosis, isConnectFailure } from './diagnose.js';
+import { diagnoseStreamFailure, compactDiagnosis, formatDiagnosis, isConnectFailure, deepCode } from './diagnose.js';
+import { probeEndpoint, describeProbe } from './probe.js';
 
 /** 使用单调时钟为同一逻辑请求内的所有尝试计时。 */
 const PERMANENT_CODES = new Set([
@@ -249,6 +250,9 @@ function safeFailureCode(code) {
 
 export async function* guardedStream({
   options, cfg, openStream, planSwitch, onFailure, onSuccess, onEvent, onUsage, resolveBaseURL,
+  probeTimeoutMs = 5000,
+  // 探针可替换：测试不该依赖真实网络，生产用默认实现。
+  probe = probeEndpoint,
 }) {
   const emit = (event) => { try { onEvent?.(event); } catch { /* 忽略日志故障 */ } };
   const original = { provider: String(options?.provider || ''), model: String(options?.model || '') };
@@ -483,10 +487,24 @@ export async function* guardedStream({
     const baseURLOfRoute = () => {
       try { return resolveBaseURL?.(route.provider) || ''; } catch { return ''; }
     };
+    const routeBaseURL = baseURLOfRoute();
+    /**
+     * 连接类失败才探活：这是唯一「探了能改变结论」的情形。
+     * 鉴权错、模型名错、商家限流都不是网络问题，探活只会拖慢失败反馈。
+     */
+    const connectFailure = isConnectFailure(verdict.code) || isConnectFailure(deepCode(thrown?.cause));
+    let probeCtx = {};
+    if (connectFailure && routeBaseURL && typeof probe === 'function') {
+      try {
+        const result = await probe(routeBaseURL, { timeoutMs: probeTimeoutMs });
+        probeCtx = { probeSummary: describeProbe(result).summary, probeVerdict: result.verdict };
+        emit({ type: 'probe', ...route, verdict: result.verdict, dns: result.dns, tcp: result.tcp });
+      } catch { /* 探针失败不影响主错误 */ }
+    }
     const diagnosis = verdict.kind === 'ok' || verdict.kind === 'cancelled' ? null : (
       diagnoseStreamFailure(
         { code: verdict.code, message: verdict.message, status: verdict.status, cause: thrown?.cause },
-        { provider: route.provider, model: route.model, baseURL: baseURLOfRoute() },
+        { provider: route.provider, model: route.model, baseURL: routeBaseURL, ...probeCtx },
       ) || {
         // 兜底：不是连接/凭据/额度/模型名这类可判定问题，也要说清「试了几家、都怎么失败的」。
         code: safeFailureCode(verdict.code), severity: 'degraded', kind: 'merchant',
